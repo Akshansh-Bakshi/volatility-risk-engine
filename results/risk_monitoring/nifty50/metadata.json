@@ -1,17 +1,82 @@
 {
+  "artifact_schema_version": 1,
   "experiment": "Stage 13A trailing historical risk monitoring",
-  "created_at_utc": "2026-10-24T05:06:45.199231+00:00",
+  "created_at_utc": "2026-10-29T18:09:34.474676+00:00",
   "data": {
     "source": "yahoo_finance",
     "ticker": "^NSEI",
     "requested_start": "2005-01-01",
     "requested_end": "latest available",
     "adjusted_prices": true,
-    "retrieved_at_utc": "2026-10-09T17:16:56.712254+00:00",
+    "retrieved_at_utc": "2026-10-29T18:08:54.718805+00:00",
     "cache_entry_used": true,
+    "lineage": {
+      "schema_version": 1,
+      "ticker": "^NSEI",
+      "provider": "yahoo_finance",
+      "source_state": "cached",
+      "retrieved_at_utc": "2026-10-29T18:08:54.718805+00:00",
+      "requested_range": "2005-01-01..latest",
+      "actual_start_date": "2007-09-17",
+      "actual_last_observation_date": "2026-10-29",
+      "observation_count": 4690,
+      "adjusted_prices": true,
+      "cache_identifier": "%5ENSEI__1d__2005-01-01__latest__adjusted.json",
+      "data_sha256": "ab00773bf50e13b07f9429b4c70e5706c77f34b856d302f5f80a9a527abd6809",
+      "validation_warnings": [
+        "19 interval(s) contain more than one missing weekday; exchange holidays cannot be distinguished from missing sessions without a calendar (2008-03-19..2008-03-24, 2009-03-09..2009-03-12, 2009-04-29..2009-05-04, 2009-12-24..2009-12-29, 2011-08-30..2011-09-02).",
+        "31 provider row(s) without a close were removed and not filled."
+      ],
+      "dropped_close_dates": [
+        "2008-11-27",
+        "2009-04-30",
+        "2009-10-13",
+        "2010-02-06",
+        "2011-05-31",
+        "2011-07-14",
+        "2011-11-24",
+        "2011-12-26",
+        "2012-01-02",
+        "2012-01-07",
+        "2012-03-03",
+        "2012-05-21",
+        "2012-08-28",
+        "2012-09-08",
+        "2012-11-11",
+        "2013-01-01",
+        "2014-01-01",
+        "2014-02-17",
+        "2014-03-22",
+        "2014-04-24",
+        "2014-10-15",
+        "2015-01-01",
+        "2015-02-28",
+        "2015-04-15",
+        "2016-01-01",
+        "2016-08-12",
+        "2018-01-01",
+        "2019-01-01",
+        "2019-10-27",
+        "2020-11-14",
+        "2026-01-15"
+      ],
+      "provisional_bar_handling": {
+        "date": "2026-10-29",
+        "excluded": true,
+        "include_provisional_bar_setting": false
+      },
+      "ingestion_configuration": {
+        "cache_enabled": true,
+        "cache_max_age_hours": 6.0,
+        "provider_timeout_seconds": 15.0,
+        "provider_retries": 1,
+        "minimum_observations": 250
+      },
+      "fallback_reason": null
+    },
     "actual_price_start": "2007-09-17",
-    "actual_price_end": "2026-10-09",
-    "price_observations": 4677,
+    "actual_price_end": "2026-10-29",
+    "price_observations": 4690,
     "return_metadata": {
       "ticker": "^NSEI",
       "frequency": "1d",
@@ -19,20 +84,20 @@
       "return_definition": "log: R_t = ln(P_t / P_(t-1))",
       "stored_scale": "decimal",
       "modeling_scale": "percent",
-      "price_observations": 4676,
-      "return_observations": 4675,
+      "price_observations": 4689,
+      "return_observations": 4688,
       "first_price_date": "2007-09-17",
       "first_return_date": "2007-09-18",
-      "last_return_date": "2026-10-08",
+      "last_return_date": "2026-10-28",
       "flagged_gaps": 47,
       "gap_tolerance_weekdays": 1,
       "ingestion_rows_dropped": 31,
       "excluded_observations": 1,
-      "provisional_bar": "2026-10-09",
+      "provisional_bar": "2026-10-29",
       "provisional_bar_excluded": true,
       "last_return_is_provisional": false,
       "source": "yahoo_finance",
-      "fetched_at": "2026-10-09T17:16:56.712254+00:00"
+      "fetched_at": "2026-10-29T18:08:54.718805+00:00"
     }
   },
   "risk_configuration": {
@@ -52,9 +117,9 @@
     "provisional_bar_excluded": true
   },
   "summary": {
-    "observations": 4675,
+    "observations": 4688,
     "start": "2007-09-18",
-    "end": "2026-10-08",
+    "end": "2026-10-28",
     "windows": {
       "realised_volatility_sessions": 20,
       "historical_var_es_prior_sessions": 250,
@@ -73,17 +138,17 @@
     },
     "maximum_drawdown_pct": -59.85591399335757,
     "latest": {
-      "realised_volatility_20d_annualised_pct": 12.741484855390269,
-      "historical_var_95_pct": 1.5087918294525806,
-      "historical_es_95_pct": 1.9986099642989197,
+      "realised_volatility_20d_annualised_pct": 14.548392935967284,
+      "historical_var_95_pct": 1.5403130203998376,
+      "historical_es_95_pct": 2.009485631761163,
       "historical_var_99_pct": 2.1516572695084286,
       "historical_es_99_pct": 2.705781837562647
     },
     "breaches": {
       "95": {
         "all_count": 234,
-        "all_rate": 0.05288135593220339,
-        "all_observations": 4425,
+        "all_rate": 0.05272645335736818,
+        "all_observations": 4438,
         "recent_count": 3,
         "recent_rate": 0.05,
         "recent_observations": 60,
@@ -91,8 +156,8 @@
       },
       "99": {
         "all_count": 68,
-        "all_rate": 0.015367231638418079,
-        "all_observations": 4425,
+        "all_rate": 0.015322217214961695,
+        "all_observations": 4438,
         "recent_count": 0,
         "recent_rate": 0.0,
         "recent_observations": 60,
@@ -110,5 +175,5 @@
       "gap_policy": "gap-spanning returns are retained, as in ReturnSeries, and remain part of trailing windows"
     }
   },
-  "duration_seconds": 9.101185899999109
+  "duration_seconds": 2.4523511000006692
 }

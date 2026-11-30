@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ast
+import inspect
 import json
 from pathlib import Path
 from datetime import date, datetime, timedelta, timezone
@@ -12,6 +14,7 @@ from streamlit.testing.v1 import AppTest
 
 import app
 from app import _price_unit, load_forecast_dashboard_artifacts, load_synopsis_data, load_var_dashboard_artifacts, resolve_ticker
+from src.risk.figures import plot_var_forecasts_interactive
 from tests.data_fakes import make_market_data, make_prices
 
 APP_PATH = Path(__file__).resolve().parents[1] / "app.py"
@@ -172,7 +175,7 @@ def test_var_artifact_loader_handles_missing_and_incomplete_files(tmp_path: Path
     incomplete = load_var_dashboard_artifacts(tmp_path)
     assert not incomplete.available
     assert incomplete.status == "incomplete"
-    assert "incomplete or invalid" in incomplete.message
+    assert "garch_var95_pct" in incomplete.message
 
 
 def test_var_artifact_loader_marks_old_retrieval_as_stale(tmp_path: Path) -> None:
@@ -202,6 +205,45 @@ def test_var_artifact_loader_rejects_incompatible_schema(tmp_path: Path) -> None
     assert result.status == "incomplete"
 
 
+def test_var_artifact_loader_rejects_missing_schema_version(tmp_path: Path) -> None:
+    _write_var_artifacts(tmp_path)
+    metadata_path = tmp_path / "metadata.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata.pop("artifact_schema_version")
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+    result = load_var_dashboard_artifacts(tmp_path)
+
+    assert not result.available
+    assert result.status == "incomplete"
+    assert "metadata does not identify" in result.message
+
+
+def test_interactive_var_chart_uses_light_theme_and_exposes_breaches(tmp_path: Path) -> None:
+    _write_var_artifacts(tmp_path)
+    artifacts = load_var_dashboard_artifacts(tmp_path)
+    assert artifacts.forecasts is not None
+    artifacts.forecasts.loc[artifacts.forecasts.index[3], "garch_breach95"] = True
+    artifacts.forecasts.loc[artifacts.forecasts.index[3], "realised_loss_pct"] = 2.1
+
+    figure = plot_var_forecasts_interactive(artifacts.forecasts)
+
+    assert figure.layout.paper_bgcolor == "#FFFFFF"
+    assert figure.layout.plot_bgcolor == "#FFFFFF"
+    assert figure.layout.font.color == "#17263D"
+    assert figure.layout.hoverlabel.bgcolor == "#FFFFFF"
+    assert figure.layout.yaxis2.tickfont.color == "#64748B"
+    assert all(annotation.font.color == "#17263D" for annotation in figure.layout.annotations)
+    assert figure.layout.height == 560
+    assert any(trace.name == "VaR breach" and trace.marker.symbol == "x" for trace in figure.data)
+    thresholds = [trace for trace in figure.data if "VaR95" in (trace.hovertemplate or "") or "VaR99" in (trace.hovertemplate or "")]
+    assert all(trace.marker.color == "#DC2626" for trace in figure.data if trace.name == "VaR breach")
+    assert len({trace.line.dash for trace in thresholds[:3]}) == 3
+    assert any(trace.line.dash == "solid" for trace in thresholds)
+    assert any(trace.line.dash == "dash" for trace in thresholds)
+    assert all("%d %b %Y" in trace.hovertemplate for trace in figure.data if trace.hovertemplate)
+
+
 def _write_forecast_artifacts(directory: Path, *, created_at: datetime | None = None) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     index = pd.bdate_range("2025-01-02", periods=3, name="date")
@@ -223,7 +265,19 @@ def _write_forecast_artifacts(directory: Path, *, created_at: datetime | None = 
         "created_at_utc": created.isoformat(),
         "data": {"retrieved_at_utc": created.isoformat()},
         "evaluation": {"start": index[0].date().isoformat(), "end": index[-1].date().isoformat(), "observations": 3},
-        "models": {"xgboost": {"version": "test"}},
+        "models": {"xgboost": {
+            "version": "test",
+            "tuning": {
+                "validation_start": "2024-12-02",
+                "validation_end": "2024-12-31",
+                "validation_observations": 3,
+                "selected_configuration": {
+                    "n_estimators": 150,
+                    "max_depth": 2,
+                    "random_state": 42,
+                },
+            },
+        }},
     }
     (directory / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
 
@@ -249,6 +303,131 @@ def test_forecast_artifact_loader_handles_fresh_stale_and_bad_schema(tmp_path: P
     assert not invalid.available and invalid.status == "incomplete"
 
 
+def test_forecast_artifact_loader_reports_missing_schema_version(tmp_path: Path) -> None:
+    _write_forecast_artifacts(tmp_path)
+    metadata_path = tmp_path / "metadata.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata.pop("artifact_schema_version")
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+    result = load_forecast_dashboard_artifacts(tmp_path)
+
+    assert not result.available
+    assert result.status == "incomplete"
+    assert "supported schema version" in result.message
+
+
+def test_forecast_dashboard_missing_artifacts_renders_status_as_streamlit_command(
+    tmp_path: Path,
+) -> None:
+    script = (
+        "import app\n"
+        "from pathlib import Path\n"
+        f"app.ADVANCED_FORECAST_RESULTS_DIR = Path({str(tmp_path)!r})\n"
+        "app._render_forecasting()\n"
+    )
+    at = AppTest.from_string(script, default_timeout=30).run()
+
+    assert not at.exception
+    assert len(at.info) == 1
+    assert "daily_forecasts.csv" in at.info[0].value
+    renderer = ast.parse(inspect.getsource(app._render_forecasting))
+    status_command_expression = any(
+        isinstance(node, ast.IfExp)
+        and any(
+            isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Attribute)
+            and isinstance(call.func.value, ast.Name)
+            and call.func.value.id == "st"
+            for call in ast.walk(node)
+        )
+        for node in ast.walk(renderer)
+    )
+    assert not status_command_expression
+
+
+def test_dashboard_renders_all_analysis_areas_with_missing_saved_artifacts(
+    tmp_path: Path,
+) -> None:
+    script = (
+        "import app\n"
+        "from pathlib import Path\n"
+        "from datetime import date\n"
+        "from tests.data_fakes import make_market_data, make_prices\n"
+        f"app.ADVANCED_FORECAST_RESULTS_DIR = Path({str(tmp_path / 'forecast')!r})\n"
+        f"app.VAR_RESULTS_DIR = Path({str(tmp_path / 'var')!r})\n"
+        f"app.RISK_MONITORING_RESULTS_DIR = Path({str(tmp_path / 'monitoring')!r})\n"
+        f"app.STRESS_TESTING_RESULTS_DIR = Path({str(tmp_path / 'stress')!r})\n"
+        "class StubLoader:\n"
+        "    def load(self, request):\n"
+        "        return make_market_data(make_prices(periods=520), ticker=request.ticker, source='test_provider')\n"
+        "data = app.load_synopsis_data(StubLoader(), '^NSEI', date(2022, 1, 1), date(2024, 1, 1))\n"
+        "app._render_dashboard(data)\n"
+    )
+    at = AppTest.from_string(script, default_timeout=30).run()
+
+    assert not at.exception
+    assert not at.error
+    assert len(at.tabs) == 0
+    assert at.radio[0].options == [
+        "Market Overview",
+        "Statistical Analysis",
+        "Forecast Lab",
+        "Risk & Backtesting",
+        "Stress Testing",
+        "Data & Diagnostics",
+    ]
+    assert any("Market Overview" in item.value for item in at.markdown)
+    renderer = ast.parse(inspect.getsource(app._render_dashboard))
+    overview = next(
+        node for node in ast.walk(renderer)
+        if isinstance(node, ast.If)
+        and isinstance(node.test, ast.Compare)
+        and isinstance(node.test.left, ast.Name)
+        and node.test.left.id == "section"
+        and any(isinstance(value, ast.Constant) and value.value == "Market Overview" for value in node.test.comparators)
+    )
+    chart_calls = [
+        statement.value
+        for statement in overview.body
+        if isinstance(statement, ast.Expr)
+        and isinstance(statement.value, ast.Call)
+        and isinstance(statement.value.func, ast.Attribute)
+        and statement.value.func.attr == "plotly_chart"
+    ]
+    assert len(chart_calls) == 4
+    assert all(
+        any(keyword.arg == "use_container_width" and isinstance(keyword.value, ast.Constant) and keyword.value.value is True
+            for keyword in call.keywords)
+        for call in chart_calls
+    )
+    for section in at.radio[0].options[1:]:
+        at.radio[0].set_value(section).run()
+        assert not at.exception
+        assert not at.error
+        assert at.radio[0].value == section
+
+
+def test_market_overview_charts_use_desktop_row_height() -> None:
+    market = make_market_data(make_prices(periods=520), ticker="^NSEI")
+
+    class StubLoader:
+        def load(self, request):
+            return market
+
+    data = load_synopsis_data(StubLoader(), "^NSEI", date(2022, 1, 1), date(2024, 1, 1))
+    metrics = app.calculate_dashboard_metrics(data.market_data, data.returns)
+    figures = (
+        app._price_figure(data),
+        app._rolling_volatility_figure(data, metrics),
+        app._returns_figure(data),
+        app._drawdown_figure(data, metrics),
+    )
+
+    assert [figure.layout.height for figure in figures] == [360, 360, 360, 360]
+    assert all(figure.layout.yaxis.title.text for figure in figures)
+
+
 def test_forecast_dashboard_rerender_reads_artifacts_without_training(tmp_path: Path) -> None:
     _write_forecast_artifacts(tmp_path, created_at=datetime.now(timezone.utc))
     script = (
@@ -268,7 +447,11 @@ def test_forecast_dashboard_rerender_reads_artifacts_without_training(tmp_path: 
     assert not rendered.exception
     assert len(rendered.dataframe) >= 1
     visible = " ".join(item.value for group in (rendered.markdown, rendered.caption) for item in group)
-    assert "Saved NIFTY 50 adjusted-close forecast comparison" in visible
+    assert "Forecast comparison" in visible
+    assert "XGBoost tuning validation (recursive, before the final holdout)" in visible
+    assert "2024-12-02 to 2024-12-31 (3 sessions)" in visible
+    assert "selected 150 trees, depth 2, seed 42" in visible
+    assert "Final untouched holdout: 2025-01-02 to 2025-01-06 (3 sessions)" in visible
 
 
 def test_risk_tab_renders_saved_metrics_and_scope_note(tmp_path: Path) -> None:
@@ -318,3 +501,19 @@ def test_risk_tab_renders_gracefully_when_artifacts_are_missing(tmp_path: Path) 
     assert len(at.info) == 1
     assert "Saved Stage 10 results are unavailable" in at.info[0].value
     assert len(at.dataframe) == 0
+
+
+def test_diagnostic_theme_keeps_labels_and_legend_legible_on_white() -> None:
+    from matplotlib.figure import Figure
+    from matplotlib.colors import to_hex
+
+    figure = Figure()
+    axis = figure.subplots()
+    axis.plot([0, 1], [1, 2], label="Sample")
+    axis.legend()
+    app._style_matplotlib_figure(figure)
+
+    assert to_hex(figure.get_facecolor()).upper() == "#FFFFFF"
+    assert to_hex(axis.get_facecolor()).upper() == "#FFFFFF"
+    assert axis.xaxis.label.get_color() == "#17263D"
+    assert all(text.get_color() == "#17263D" for text in axis.get_legend().get_texts())

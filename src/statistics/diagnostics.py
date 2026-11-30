@@ -618,13 +618,6 @@ def run_all_diagnostics(
     return diag
 
 
-# ---------------------------------------------------------------------------
-# ACF / PACF figure builders  (added to figures.py contract)
-# ---------------------------------------------------------------------------
-# These live here (not in figures.py) because they depend on statsmodels.
-# figures.py intentionally has no statsmodels dependency so it stays importable
-# without the heavy scientific stack for the dashboard's basic EDA page.
-
 
 def plot_acf(
     returns: ReturnSeries,
@@ -662,16 +655,16 @@ def plot_acf(
 
     fig = _mfig.Figure(figsize=figsize, tight_layout=True)
     ax = fig.add_subplot(1, 1, 1)
-    ax.bar(lags_arr[1:], acf_vals[1:], color="#1f77b4", alpha=0.7, width=0.4)
+    ax.bar(lags_arr[1:], acf_vals[1:], color="#2563EB", alpha=0.7, width=0.4)
     ax.fill_between(
         lags_arr[1:],
         -conf_lower[1:],
         conf_upper[1:],
         alpha=0.2,
-        color="#ff7f0e",
+        color="#64748B",
         label=f"{int((1 - alpha) * 100)}% CI",
     )
-    ax.axhline(0, color="black", linewidth=0.6)
+    ax.axhline(0, color="#64748B", linewidth=0.6)
     label = "squared returns" if squared else "returns"
     ax.set_xlabel("Lag")
     ax.set_ylabel("ACF")
@@ -717,16 +710,16 @@ def plot_pacf(
 
     fig = _mfig.Figure(figsize=figsize, tight_layout=True)
     ax = fig.add_subplot(1, 1, 1)
-    ax.bar(lags_arr[1:], pacf_vals[1:], color="#2ca02c", alpha=0.7, width=0.4)
+    ax.bar(lags_arr[1:], pacf_vals[1:], color="#0D9488", alpha=0.7, width=0.4)
     ax.fill_between(
         lags_arr[1:],
         -conf_lower[1:],
         conf_upper[1:],
         alpha=0.2,
-        color="#ff7f0e",
+        color="#64748B",
         label=f"{int((1 - alpha) * 100)}% CI",
     )
-    ax.axhline(0, color="black", linewidth=0.6)
+    ax.axhline(0, color="#64748B", linewidth=0.6)
     ax.set_xlabel("Lag")
     ax.set_ylabel("PACF")
     ax.set_title(title or f"{returns.ticker} — PACF of returns (percent scale)")

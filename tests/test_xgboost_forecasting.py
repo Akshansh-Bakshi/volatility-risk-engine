@@ -20,6 +20,7 @@ from src.forecasting.xgboost import (
     XGBoostPriceForecaster,
     build_price_features,
     build_supervised_price_data,
+    tune_xgboost,
 )
 from tests.data_fakes import make_market_data
 
@@ -166,3 +167,45 @@ def test_xgboost_training_is_reproducible() -> None:
     first = XGBoostPriceForecaster(config).fit(prices).forecast(future)
     second = XGBoostPriceForecaster(config).fit(prices).forecast(future)
     np.testing.assert_array_equal(first.to_numpy(), second.to_numpy())
+
+
+def test_tuning_uses_prior_chronological_validation_and_selects_deterministically() -> None:
+    prices = _prices(240)
+    candidates = (
+        {"n_estimators": 8, "max_depth": 2},
+        {"n_estimators": 12, "max_depth": 3},
+    )
+    pre_holdout = prices.iloc[:-60]
+    first = tune_xgboost(pre_holdout, ticker="TEST", validation_horizon=20, candidate_overrides=candidates)
+    second = tune_xgboost(pre_holdout, ticker="TEST", validation_horizon=20, candidate_overrides=candidates)
+
+    assert first.fit_end == pre_holdout.index[-21].date()
+    assert first.validation_start == pre_holdout.index[-20].date()
+    assert first.validation_end == pre_holdout.index[-1].date()
+    assert first.validation_end < prices.index[-60].date()
+    assert first.metadata() == second.metadata()
+    assert first.selected_config == first.candidates[first.selected_candidate]["configuration"]
+    assert first.candidates[first.selected_candidate]["rmse"] == min(row["rmse"] for row in first.candidates)
+
+
+def test_tuning_fit_never_receives_validation_actuals(monkeypatch: pytest.MonkeyPatch) -> None:
+    prices = _prices(120)
+    seen: list[pd.DatetimeIndex] = []
+
+    def fit(self, train_prices):
+        seen.append(train_prices.index.copy())
+        return self
+
+    def forecast(self, forecast_index):
+        return pd.Series([100.0] * len(forecast_index), index=forecast_index)
+
+    monkeypatch.setattr(XGBoostPriceForecaster, "fit", fit)
+    monkeypatch.setattr(XGBoostPriceForecaster, "forecast", forecast)
+    result = tune_xgboost(
+        prices, ticker="TEST", validation_horizon=20,
+        candidate_overrides=({"n_estimators": 8}, {"n_estimators": 12}),
+    )
+
+    assert len(seen) == 2
+    assert all(index.equals(prices.index[:-20]) for index in seen)
+    assert result.validation_start == prices.index[-20].date()

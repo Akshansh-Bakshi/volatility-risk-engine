@@ -1,7 +1,7 @@
 {
-  "observations": 4675,
+  "observations": 4688,
   "start": "2007-09-18",
-  "end": "2026-10-08",
+  "end": "2026-10-28",
   "windows": {
     "realised_volatility_sessions": 20,
     "historical_var_es_prior_sessions": 250,
@@ -20,17 +20,17 @@
   },
   "maximum_drawdown_pct": -59.85591399335757,
   "latest": {
-    "realised_volatility_20d_annualised_pct": 12.741484855390269,
-    "historical_var_95_pct": 1.5087918294525806,
-    "historical_es_95_pct": 1.9986099642989197,
+    "realised_volatility_20d_annualised_pct": 14.548392935967284,
+    "historical_var_95_pct": 1.5403130203998376,
+    "historical_es_95_pct": 2.009485631761163,
     "historical_var_99_pct": 2.1516572695084286,
     "historical_es_99_pct": 2.705781837562647
   },
   "breaches": {
     "95": {
       "all_count": 234,
-      "all_rate": 0.05288135593220339,
-      "all_observations": 4425,
+      "all_rate": 0.05272645335736818,
+      "all_observations": 4438,
       "recent_count": 3,
       "recent_rate": 0.05,
       "recent_observations": 60,
@@ -38,8 +38,8 @@
     },
     "99": {
       "all_count": 68,
-      "all_rate": 0.015367231638418079,
-      "all_observations": 4425,
+      "all_rate": 0.015322217214961695,
+      "all_observations": 4438,
       "recent_count": 0,
       "recent_rate": 0.0,
       "recent_observations": 60,

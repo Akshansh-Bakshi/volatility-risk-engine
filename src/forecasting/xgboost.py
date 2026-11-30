@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
 from src.exceptions import ForecastingDataError, ForecastingError
+from src.forecasting.evaluation import evaluate_forecast
+from src.forecasting.result import ForecastResult
 
 LAGS = (1, 2, 5, 10, 20)
 ROLLING_WINDOWS = (5, 20)
@@ -25,6 +28,100 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "tree_method": "hist",
     "verbosity": 0,
 }
+TUNING_CANDIDATES: tuple[dict[str, Any], ...] = (
+    {"n_estimators": 150, "max_depth": 2},
+    {"n_estimators": 300, "max_depth": 2},
+    {"n_estimators": 150, "max_depth": 3},
+    {"n_estimators": 300, "max_depth": 3},
+)
+
+
+@dataclass(frozen=True)
+class XGBoostTuningResult:
+    selected_config: dict[str, Any]
+    selected_candidate: int
+    candidates: tuple[dict[str, Any], ...]
+    fit_start: date
+    fit_end: date
+    validation_start: date
+    validation_end: date
+    fit_observations: int
+    validation_observations: int
+
+    def metadata(self) -> dict[str, Any]:
+        return {
+            "method": "single chronological 60-session validation; recursive forecasts",
+            "selection_metric": "RMSE; ties resolved by MAE then candidate order",
+            "random_seed": RANDOM_SEED,
+            "fit_start": self.fit_start.isoformat(),
+            "fit_end": self.fit_end.isoformat(),
+            "fit_observations": self.fit_observations,
+            "validation_start": self.validation_start.isoformat(),
+            "validation_end": self.validation_end.isoformat(),
+            "validation_observations": self.validation_observations,
+            "selected_candidate": self.selected_candidate,
+            "selected_configuration": self.selected_config,
+            "candidates": list(self.candidates),
+        }
+
+
+def tune_xgboost(
+    pre_holdout_prices: pd.Series,
+    *,
+    ticker: str,
+    validation_horizon: int = 60,
+    candidate_overrides: tuple[dict[str, Any], ...] = TUNING_CANDIDATES,
+) -> XGBoostTuningResult:
+    """Select settings using only a recursive forecast within pre-holdout history."""
+    prices = _validate_prices(pre_holdout_prices)
+    if isinstance(validation_horizon, bool) or not isinstance(validation_horizon, int) or validation_horizon < 1:
+        raise ForecastingDataError("validation_horizon must be a positive integer.")
+    if len(prices) - validation_horizon < max(LAGS) + 30:
+        raise ForecastingDataError("Insufficient pre-holdout history for XGBoost fit and validation.")
+    if not candidate_overrides:
+        raise ForecastingDataError("At least one tuning candidate is required.")
+    fit_prices = prices.iloc[:-validation_horizon]
+    validation = prices.iloc[-validation_horizon:]
+    records: list[dict[str, Any]] = []
+    for overrides in candidate_overrides:
+        config = {**DEFAULT_CONFIG, **overrides}
+        model = XGBoostPriceForecaster(config).fit(fit_prices)
+        prediction = model.forecast(validation.index)
+        result = ForecastResult(
+            model_name="XGBoost recursive validation",
+            model_type="xgboost",
+            config=config,
+            ticker=ticker,
+            series_description="adjusted close price",
+            frequency="1d",
+            train_start=fit_prices.index[0].date(),
+            train_end=fit_prices.index[-1].date(),
+            n_train=len(fit_prices),
+            forecast_start=validation.index[0].date(),
+            forecast_end=validation.index[-1].date(),
+            n_forecast=len(validation),
+            forecast_values={timestamp.date().isoformat(): float(value) for timestamp, value in prediction.items()},
+            fitted=True,
+        )
+        score = evaluate_forecast(validation, result)
+        records.append({
+            "configuration": config,
+            "rmse": score.rmse,
+            "mae": score.mae,
+            "mape": score.mape,
+        })
+    best = min(range(len(records)), key=lambda i: (records[i]["rmse"], records[i]["mae"], i))
+    return XGBoostTuningResult(
+        selected_config=records[best]["configuration"],
+        selected_candidate=best,
+        candidates=tuple(records),
+        fit_start=fit_prices.index[0].date(),
+        fit_end=fit_prices.index[-1].date(),
+        validation_start=validation.index[0].date(),
+        validation_end=validation.index[-1].date(),
+        fit_observations=len(fit_prices),
+        validation_observations=len(validation),
+    )
 
 
 def _validate_prices(prices: pd.Series) -> pd.Series:

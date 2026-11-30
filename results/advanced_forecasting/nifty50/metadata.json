@@ -1,4 +1,6 @@
 {
+  "artifact_schema_version": 1,
+  "created_at_utc": "2026-11-22T12:07:15.260531+00:00",
   "experiment": "Stage 12A recursive XGBoost adjusted-close forecasting",
   "target": {
     "name": "adjusted close price",
@@ -10,30 +12,100 @@
     "ticker": "^NSEI",
     "adjusted_prices": true,
     "requested_start": "2005-01-01",
-    "requested_end": "2026-10-19",
-    "retrieved_at_utc": "2026-10-19T10:05:00.260921+00:00",
+    "requested_end": "latest available",
+    "retrieved_at_utc": "2026-10-29T18:08:54.718805+00:00",
     "actual_start": "2007-09-17",
-    "actual_end": "2026-10-19",
-    "observations": 4683,
-    "rows_dropped_by_loader": 31
+    "actual_end": "2026-10-29",
+    "observations": 4690,
+    "rows_dropped_by_loader": 31,
+    "lineage": {
+      "schema_version": 1,
+      "ticker": "^NSEI",
+      "provider": "yahoo_finance",
+      "source_state": "cached",
+      "retrieved_at_utc": "2026-10-29T18:08:54.718805+00:00",
+      "requested_range": "2005-01-01..latest",
+      "actual_start_date": "2007-09-17",
+      "actual_last_observation_date": "2026-10-29",
+      "observation_count": 4690,
+      "adjusted_prices": true,
+      "cache_identifier": "%5ENSEI__1d__2005-01-01__latest__adjusted.json",
+      "data_sha256": "ab00773bf50e13b07f9429b4c70e5706c77f34b856d302f5f80a9a527abd6809",
+      "validation_warnings": [
+        "19 interval(s) contain more than one missing weekday; exchange holidays cannot be distinguished from missing sessions without a calendar (2008-03-19..2008-03-24, 2009-03-09..2009-03-12, 2009-04-29..2009-05-04, 2009-12-24..2009-12-29, 2011-08-30..2011-09-02).",
+        "Latest observation is 24 calendar days old (warning threshold 7); exchange holidays and provider delays may affect freshness.",
+        "31 provider row(s) without a close were removed and not filled."
+      ],
+      "dropped_close_dates": [
+        "2008-11-27",
+        "2009-04-30",
+        "2009-10-13",
+        "2010-02-06",
+        "2011-05-31",
+        "2011-07-14",
+        "2011-11-24",
+        "2011-12-26",
+        "2012-01-02",
+        "2012-01-07",
+        "2012-03-03",
+        "2012-05-21",
+        "2012-08-28",
+        "2012-09-08",
+        "2012-11-11",
+        "2013-01-01",
+        "2014-01-01",
+        "2014-02-17",
+        "2014-03-22",
+        "2014-04-24",
+        "2014-10-15",
+        "2015-01-01",
+        "2015-02-28",
+        "2015-04-15",
+        "2016-01-01",
+        "2016-08-12",
+        "2018-01-01",
+        "2019-01-01",
+        "2019-10-27",
+        "2020-11-14",
+        "2026-01-15"
+      ],
+      "provisional_bar_handling": {
+        "date": "2026-10-29",
+        "excluded": true,
+        "included": false,
+        "include_provisional_bar_setting": false
+      },
+      "ingestion_configuration": {
+        "cache_enabled": true,
+        "cache_max_age_hours": 6.0,
+        "provider_timeout_seconds": 15.0,
+        "provider_retries": 1,
+        "minimum_observations": 250
+      },
+      "fallback_reason": null
+    }
   },
   "split": {
     "ticker": "^NSEI",
     "series_description": "adjusted close price",
     "frequency": "1d",
     "train_start": "2007-09-17",
-    "train_end": "2026-07-23",
-    "n_train": 4623,
-    "test_start": "2026-07-24",
-    "test_end": "2026-10-19",
+    "train_end": "2026-07-31",
+    "n_train": 4629,
+    "test_start": "2026-08-03",
+    "test_end": "2026-10-28",
     "n_test": 60,
-    "total_observations": 4683,
+    "total_observations": 4689,
     "split_method": "chronological \u2014 no random shuffling"
   },
   "evaluation": {
-    "start": "2026-07-24",
-    "end": "2026-10-19",
-    "observations": 60
+    "target": "adjusted close price",
+    "horizon_sessions": 60,
+    "forecast_origin": "2026-07-31",
+    "start": "2026-08-03",
+    "end": "2026-10-28",
+    "observations": 60,
+    "metric_units": "price units; MAPE percent"
   },
   "features": {
     "lags": [
@@ -54,8 +126,8 @@
   "models": {
     "xgboost": {
       "configuration": {
-        "n_estimators": 300,
-        "max_depth": 3,
+        "n_estimators": 150,
+        "max_depth": 2,
         "learning_rate": 0.05,
         "subsample": 0.8,
         "colsample_bytree": 0.8,
@@ -66,7 +138,101 @@
         "verbosity": 0
       },
       "version": "3.2.0",
-      "forecast_strategy": "recursive; each prediction is appended to lag history"
+      "forecast_strategy": "recursive; each prediction is appended to lag history",
+      "tuning": {
+        "method": "single chronological 60-session validation; recursive forecasts",
+        "selection_metric": "RMSE; ties resolved by MAE then candidate order",
+        "random_seed": 42,
+        "fit_start": "2007-09-17",
+        "fit_end": "2026-05-06",
+        "fit_observations": 4569,
+        "validation_start": "2026-05-07",
+        "validation_end": "2026-07-31",
+        "validation_observations": 60,
+        "selected_candidate": 0,
+        "selected_configuration": {
+          "n_estimators": 150,
+          "max_depth": 2,
+          "learning_rate": 0.05,
+          "subsample": 0.8,
+          "colsample_bytree": 0.8,
+          "objective": "reg:squarederror",
+          "random_state": 42,
+          "n_jobs": 1,
+          "tree_method": "hist",
+          "verbosity": 0
+        },
+        "candidates": [
+          {
+            "configuration": {
+              "n_estimators": 150,
+              "max_depth": 2,
+              "learning_rate": 0.05,
+              "subsample": 0.8,
+              "colsample_bytree": 0.8,
+              "objective": "reg:squarederror",
+              "random_state": 42,
+              "n_jobs": 1,
+              "tree_method": "hist",
+              "verbosity": 0
+            },
+            "rmse": 423.114343208658,
+            "mae": 322.78619791666665,
+            "mape": 1.3671406733779625
+          },
+          {
+            "configuration": {
+              "n_estimators": 300,
+              "max_depth": 2,
+              "learning_rate": 0.05,
+              "subsample": 0.8,
+              "colsample_bytree": 0.8,
+              "objective": "reg:squarederror",
+              "random_state": 42,
+              "n_jobs": 1,
+              "tree_method": "hist",
+              "verbosity": 0
+            },
+            "rmse": 475.32415954334164,
+            "mae": 368.28626302083336,
+            "mape": 1.560092250427054
+          },
+          {
+            "configuration": {
+              "n_estimators": 150,
+              "max_depth": 3,
+              "learning_rate": 0.05,
+              "subsample": 0.8,
+              "colsample_bytree": 0.8,
+              "objective": "reg:squarederror",
+              "random_state": 42,
+              "n_jobs": 1,
+              "tree_method": "hist",
+              "verbosity": 0
+            },
+            "rmse": 470.0069862073757,
+            "mae": 364.353515625,
+            "mape": 1.543325200235695
+          },
+          {
+            "configuration": {
+              "n_estimators": 300,
+              "max_depth": 3,
+              "learning_rate": 0.05,
+              "subsample": 0.8,
+              "colsample_bytree": 0.8,
+              "objective": "reg:squarederror",
+              "random_state": 42,
+              "n_jobs": 1,
+              "tree_method": "hist",
+              "verbosity": 0
+            },
+            "rmse": 476.5081610117188,
+            "mae": 370.34345703125,
+            "mape": 1.5685833687997242
+          }
+        ]
+      }
     },
     "baselines": [
       {
@@ -113,6 +279,6 @@
     },
     "caveat": "MAPE is scale-sensitive and unsuitable when actuals are zero or near zero; RMSE/MAE are primary."
   },
-  "test_data_policy": "The final holdout is not used for feature fitting, transformations, or hyperparameter selection. XGBoost test predictions are recursive.",
-  "duration_seconds": 3.165226500001154
+  "test_data_policy": "The final holdout is not used for feature fitting, transformations, or hyperparameter selection. XGBoost validation and test predictions are recursive.",
+  "duration_seconds": 3.6018162999971537
 }

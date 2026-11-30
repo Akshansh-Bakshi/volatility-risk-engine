@@ -180,13 +180,71 @@ def test_stage13_persistence_schema_and_dashboard_compatibility(tmp_path) -> Non
         f"app.RISK_MONITORING_RESULTS_DIR = Path({str(risk_dir)!r})\n"
         f"app.STRESS_TESTING_RESULTS_DIR = Path({str(stress_dir)!r})\n"
         "app._render_stage13_risk_monitoring()\n"
+        "app._render_stress_scenarios()\n"
     )
     rendered = AppTest.from_string(script, default_timeout=30).run()
     assert not rendered.exception
-    assert len(rendered.dataframe) == 2
+    assert len(rendered.dataframe) == 3
     visible = " ".join(item.value for group in (rendered.markdown, rendered.caption) for item in group)
     assert "Rolling risk monitoring" in visible
-    assert "Stress scenarios" in visible
+    assert "Historical stress windows" in visible
+
+    independent_script = (
+        "import app\n"
+        "from pathlib import Path\n"
+        f"app.VAR_RESULTS_DIR = Path({str(tmp_path / 'missing_var')!r})\n"
+        f"app.RISK_MONITORING_RESULTS_DIR = Path({str(risk_dir)!r})\n"
+        f"app.STRESS_TESTING_RESULTS_DIR = Path({str(stress_dir)!r})\n"
+        "stage13_artifacts = app.load_stage13_dashboard_artifacts()\n"
+        "app._render_risk_backtesting('^NSEI', stage13_artifacts)\n"
+        "app._render_stage13_risk_monitoring(stage13_artifacts)\n"
+    )
+    independent = AppTest.from_string(independent_script, default_timeout=30).run()
+    assert not independent.exception
+    assert len(independent.info) == 1
+    independent_visible = " ".join(item.value for group in (independent.markdown, independent.caption) for item in group)
+    assert "Rolling risk monitoring" in independent_visible
+    assert len(independent.dataframe) == 1
+
+    risk_metadata_path = risk_dir / "metadata.json"
+    valid_risk_metadata = json.loads(risk_metadata_path.read_text(encoding="utf-8"))
+    risk_metadata_without_version = dict(valid_risk_metadata)
+    risk_metadata_without_version.pop("artifact_schema_version")
+    risk_metadata_path.write_text(json.dumps(risk_metadata_without_version), encoding="utf-8")
+    risk_failure = app.load_stage13_dashboard_artifacts(risk_dir, stress_dir)
+    assert risk_failure.risk_status == "incomplete"
+    assert not risk_failure.risk_available
+    assert risk_failure.stress_available
+    assert "supported schema version" in risk_failure.risk_message
+    partial_script = (
+        "import app\n"
+        "from pathlib import Path\n"
+        f"app.RISK_MONITORING_RESULTS_DIR = Path({str(risk_dir)!r})\n"
+        f"app.STRESS_TESTING_RESULTS_DIR = Path({str(stress_dir)!r})\n"
+        "stage13_artifacts = app.load_stage13_dashboard_artifacts()\n"
+        "app._render_stage13_risk_monitoring(stage13_artifacts)\n"
+        "app._render_stress_scenarios(stage13_artifacts)\n"
+    )
+    stress_survives = AppTest.from_string(partial_script, default_timeout=30).run()
+    assert not stress_survives.exception
+    assert len(stress_survives.error) == 1
+    assert len(stress_survives.dataframe) == 2
+
+    risk_metadata_path.write_text(json.dumps(valid_risk_metadata), encoding="utf-8")
+    stress_metadata_path = stress_dir / "metadata.json"
+    valid_stress_metadata = json.loads(stress_metadata_path.read_text(encoding="utf-8"))
+    stress_metadata_without_version = dict(valid_stress_metadata)
+    stress_metadata_without_version.pop("artifact_schema_version")
+    stress_metadata_path.write_text(json.dumps(stress_metadata_without_version), encoding="utf-8")
+    stress_failure = app.load_stage13_dashboard_artifacts(risk_dir, stress_dir)
+    assert stress_failure.risk_available
+    assert stress_failure.stress_status == "incomplete"
+    assert not stress_failure.stress_available
+    assert "supported schema version" in stress_failure.stress_message
+    monitoring_survives = AppTest.from_string(partial_script, default_timeout=30).run()
+    assert not monitoring_survives.exception
+    assert len(monitoring_survives.error) == 1
+    assert len(monitoring_survives.dataframe) == 1
 
 
 def test_runner_falls_back_to_identity_matched_validated_cache(monkeypatch, tmp_path) -> None:

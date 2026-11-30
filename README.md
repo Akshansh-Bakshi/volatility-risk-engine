@@ -82,7 +82,7 @@ market data → returns → EDA / dataset profiling → statistical tests → vo
 | **Return construction (`src/preprocessing`)**: log returns, explicit decimal/percent scale, gap flags, provisional-bar policy, `ReturnSeries` | **Implemented, verified offline** |
 | **EDA / dataset profiling (src/statistics)** | Implemented, verified offline |
 | Statistical hypothesis tests | Implemented in src/statistics/diagnostics.py |
-| Classical and XGBoost price forecasting | Implemented; Stage 12A uses a 60-observation chronological holdout |
+| Classical and XGBoost price forecasting | Implemented; Stage 12A tunes XGBoost on a prior 60-session recursive validation window, then compares all models on an untouched 60-session holdout |
 | Volatility models and VaR backtesting | Implemented in `src/models`, `src/risk`, and `src/backtesting` |
 | Dashboard | Implemented in `app.py`; experiment views load saved artifacts |
 | Rolling risk and stress tests | Implemented for the available NIFTY 50 history; default stress portfolio is a single-index proxy |
@@ -90,7 +90,7 @@ market data → returns → EDA / dataset profiling → statistical tests → vo
 | Data ingestion reliability | Configurable timeout and bounded transient retries; atomic validated cache; fresh/cache/fallback lineage and fingerprints; warning-only stale/gap/large-move diagnostics |
 | Experiment artifact integrity | Related files are staged and published as complete bundles; dashboard validates schema, dates, row counts, freshness, and provenance |
 
-Stage 12A forecasts price levels for comparison only; risk forecasts use the separate return-volatility and VaR pipeline.
+Stage 12A forecasts price levels for comparison only; risk forecasts use the separate return-volatility and VaR pipeline. Its four XGBoost candidates vary tree depth (2 or 3) and estimator count (150 or 300), use seed 42, and are selected by validation RMSE with MAE and candidate order as tie-breakers. Each candidate is fitted before the validation window and forecasts that window recursively. The selected configuration is refitted on all pre-holdout prices; no feature scaler is used.
 Stage 13 adds trailing historical monitoring and deterministic stress scenarios; it does not treat hypothetical shocks as forecasts or probabilities.
 Stage 14 keeps price RMSE/MAE, variance QLIKE/errors, and VaR/ES scores in separate target groups. Its regime label compares prior-only 20-session realised volatility with a prior 252-session expanding median; the one-session squared-return variance proxy remains noisy. The FZ0 score is applied to Stage 13 rolling historical VaR/ES forecasts. Dashboard rerenders read saved artifacts and do not fit models.
 
@@ -627,21 +627,36 @@ stable interface and leaving earlier layers untouched:
   depend on hidden global state or on the day the process started.
 - **Fail loudly and informatively:** validated inputs, a project exception hierarchy
   rooted in `VolatilityRiskEngineError`, and logs with module, function and line.
-- **Generated artifacts stay out of git** (`data/`, `artifacts/`, `logs/`, ...).
+- **Local caches and temporary outputs stay out of git** (`data/`, `artifacts/`, `logs/`, ...); accepted canonical `results/` bundles are tracked.
 
 ## Setup
 
-Requires **Python 3.10 or newer** (the test suite has been run on 3.10 and 3.12).
+The release target is **Windows x64 with CPython 3.10**. The release environment
+was resolved from Python 3.10.0. Other Python versions and Linux deployments need
+their own dependency resolution and acceptance run; the Windows constraints are
+not a cross-platform lock.
 
-```bash
-git clone <repository-url> volatility-risk-engine
-cd volatility-risk-engine
+Run from the existing repository root in PowerShell. Use a new, isolated virtual
+environment; if `.venv` already contains your environment, keep it and choose
+another ignored environment directory such as `venv/` for the clean installation check.
 
+```powershell
+python --version                 # confirm Python 3.10
 python -m venv .venv
-source .venv/bin/activate          # Windows: .venv\Scripts\activate
-
-pip install -r requirements.txt
+.\.venv\Scripts\python -m pip install -r requirements.txt -c constraints-win-py310.txt
+.\.venv\Scripts\python -m pip check
+.\.venv\Scripts\python -m pytest -q
 ```
+
+`requirements.txt` declares direct dependencies, including scikit-learn required
+by `XGBRegressor`. `constraints-win-py310.txt` pins the 76 packages in their runtime
+and test dependency tree. It excludes unrelated packages from the development
+machine. A clean installation with Python 3.10.0 and its bundled pip 21.2.3
+matched all 76 pins and passed `pip check`. These are version pins, not hashes or
+an offline wheel archive; installation
+still requires access to the package index. Keep both files together. Activate this
+environment before the commands below, or replace `python` with its full relative
+path shown above.
 
 ### Configuration
 
@@ -650,6 +665,12 @@ Defaults live in `src/config.py` and can be overridden with environment variable
 process environment and does not load `.env` automatically, so export the values
 first (for example `set -a && source .env && set +a`) or set them in your IDE.
 Blank values are treated as unset. No secrets are required or stored.
+
+In PowerShell, set values in the process environment, for example
+`$env:VRE_DATA_DIR = 'data'` and `$env:VRE_LOG_LEVEL = 'INFO'`, before startup.
+Relative data paths are resolved from the working directory. The default data
+directory and dashboard artifact paths are anchored to the repository; runner
+output paths are relative, so always run the commands below from the repository root.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -692,6 +713,24 @@ loader considers it fresh; otherwise the runner reports the provider failure.
 `VRE_USE_CACHE=false` disables cache reads and writes. A cache-backed run is
 identified in each artifact's lineage and does not verify live Yahoo connectivity.
 
+The four experiment entry points are fixed NIFTY 50 experiments with adjusted
+daily prices. Stages 9 and 12A use the configured start and request latest data;
+Stage 10 uses the fixed 2005-01-01 start and Stage 9's saved evaluation dates;
+Stage 13 honors both configured dates. The ticker and end-date environment
+settings therefore do not override every experiment's design.
+
+Offline reproduction requires an existing identity-matched cache entry; caches
+are intentionally git-ignored and are not included with a clone. A settled explicit
+date-range cache can be reused by the loader offline. Latest requests expire after
+the configured age and may attempt a network fetch. Stage 13's fallback attempts
+the provider first. There is no global offline-only switch. Do not interpret
+`VRE_USE_CACHE=false` as offline mode: it forces provider access.
+
+The dashboard opens its analysis tabs after a market profile has loaded. For an
+offline demo, select an asset and exact date range already present in a settled
+local cache. Saved `results/` files alone do not populate that market profile.
+The date control initially ends today; select the cached end date explicitly.
+
 | Experiment | Files |
 | --- | --- |
 | Stage 9 volatility forecasts | `results/volatility_forecasting/nifty50/` |
@@ -704,8 +743,29 @@ identified in each artifact's lineage and does not verify live Yahoo connectivit
 The dashboard reads saved artifacts and does not train models during rerenders:
 
 ```bash
-streamlit run app.py
+python -m streamlit run app.py --server.headless true
 ```
+
+### Evaluator walkthrough (10–12 minutes)
+
+Use the existing settled cache entry `data/cache/market/%5ENSEI__1d__2005-01-01__2026-10-30__adjusted.json` for an offline run. From the repository root, activate the verified Windows/Python 3.10 environment and launch:
+
+```powershell
+.\.venv\Scripts\python -m streamlit run app.py --server.headless true
+```
+
+In **Market controls**, choose **India → NIFTY 50**, set **Historical period** to **2005-01-01 through 2026-10-30**, and select **Load market data**. The app starts with the end date set to today; the explicit cached date range is required for this offline profile. Confirm the header says cached data and coverage through 29 Oct 2026. The saved experiments are NIFTY 50 results with their own evaluation windows; selecting the profile does not rerun them.
+
+Suggested sequence:
+
+1. **Market Overview** (1 min): sample coverage, adjusted price, returns, annualised volatility and drawdown.
+2. **Statistical Analysis** (2 min): daily log-return distribution, descriptive statistics, stationarity/autocorrelation and ARCH diagnostics.
+3. **Forecast Lab** (3 min): Stage 12A recursive XGBoost against ARIMA, SARIMA and Holt-Winters on the same untouched 60-session holdout; then Stage 9 GARCH/EGARCH one-step variance diagnostics. Read the displayed XGBoost validation dates separately from the final holdout dates. Price forecasts are not risk forecasts.
+4. **Risk & Backtesting** (2 min): Stage 10 GARCH/EGARCH/historical VaR at 95% and 99%, breach tests, then independent Stage 13 rolling historical VaR/ES monitoring.
+5. **Stress Testing** (2 min): Stage 13 historical and deterministic hypothetical scenarios. Scenarios are not probability-weighted forecasts.
+6. **Data & Diagnostics** (1 min): profile quality and readiness/freshness of each saved artifact bundle.
+
+The dashboard requires both a loadable market profile and saved artifacts. Stage 13 monitoring and stress bundles load independently, so one can remain available if the other is missing or invalid. Offline use depends on the local cache, which is not distributed with the repository; this runbook does not verify live Yahoo connectivity.
 
 Artifact panels report missing or invalid outputs and mark results stale when either
 their data retrieval, artifact creation, or saved files are more than 30 days old.
@@ -713,12 +773,13 @@ They continue to show structurally valid stale results with a visible warning so
 evaluation period and retrieval time remain inspectable. Incompatible schemas and
 partial bundles are not displayed as valid results.
 
-The Stage 16 cached-data acceptance run used the local NIFTY 50 cache. Stages 9 and
-10 evaluated 252 sessions from 2025-09-30 through 2026-10-08; Stage 12A evaluated a
-60-session holdout from 2026-07-15 through 2026-10-08. Stage 13 generated 4,668
-monitoring rows and 13 stress scenarios using data through 2026-09-29. These are
-cached-data experiment results, not a live Yahoo verification or a claim of future
-model performance.
+The current saved NIFTY 50 artifacts evaluate 252 Stage 9/10 sessions from
+2025-10-20 through 2026-10-28. Stage 12A validates on 2026-05-07 through
+2026-07-31, then evaluates its untouched 60-session holdout from 2026-08-03
+through 2026-10-28. Stage 13 contains 4,688 monitoring rows and 13 stress
+scenarios. The Stage 12A tuning rerun used the validated local cache; its lineage
+records that provenance. These historical results do not establish future model
+performance or verify a new live Yahoo retrieval.
 
 ## Running the tests
 
@@ -731,13 +792,18 @@ The normal suite replaces the `yfinance` boundary with a fake that follows its d
 behaviour, so it runs offline. The `live` tests are deselected by default and fail (rather
 than skip) when Yahoo cannot be reached.
 
-Stage 16 verification ran on Python 3.10.0: **1,082 passed, 1 skipped, 5 deselected**.
+The release check in the clean constrained Windows/Python 3.10.0 environment passed:
+**1,091 passed, 1 skipped, 5 deselected**.
+The focused dashboard, independent Stage 13 bundles, configuration, imports and
+cache checks passed **268 tests**. A headless Streamlit server returned HTTP 200
+`ok` from its health endpoint; all four runner modules imported successfully.
 The skipped platform-specific logging test requires `time.tzset`, which Windows does
 not provide. The five deselected tests are the opt-in live Yahoo checks. The acceptance
 workflows listed above used validated local cache entries, so they do not count as live
-network verification. `requirements.txt` keeps tested minimum versions rather than a
-full platform-specific lock file; reproducible deployments should install in a
-controlled environment and record the resolved versions.
+network verification. Use the Windows constraints installation above to reproduce
+the release dependencies. Preserve the tracked `results/` bundles when packaging
+the application; `data/`, local secrets, virtual environments and test caches remain
+excluded. The older `results/phase2/` bundle is retained project history.
 
 ## Disclaimer
 

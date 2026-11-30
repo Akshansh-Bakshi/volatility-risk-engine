@@ -1,5 +1,5 @@
 model_name,model_type,ticker,series_description,frequency,eval_start,eval_end,n_observations,rmse,mae,mape,n_zero_actuals,notes
-"ARIMA(1,1,0)",arima,^NSEI,adjusted close price,1d,2026-07-24,2026-10-19,60,745.6801425915977,624.2993139392486,2.678865207902903,0,[]
-"SARIMA(1,1,0)(1,0,0,5)",sarima,^NSEI,adjusted close price,1d,2026-07-24,2026-10-19,60,745.6725529383011,624.2972542843185,2.6788541201218496,0,[]
-HoltWinters(trend=add),holtwinters,^NSEI,adjusted close price,1d,2026-07-24,2026-10-19,60,852.6209129258391,693.0704898266463,2.9848124309447965,0,[]
-XGBoost recursive,xgboost,^NSEI,adjusted close price,1d,2026-07-24,2026-10-19,60,849.9216760452281,662.7930338541667,2.8650227915049618,0,[]
+"ARIMA(1,1,0)",arima,^NSEI,adjusted close price,1d,2026-08-03,2026-10-28,60,1144.7281527346738,927.4667137534981,4.037245977752121,0,[]
+"SARIMA(1,1,0)(1,0,0,5)",sarima,^NSEI,adjusted close price,1d,2026-08-03,2026-10-28,60,1144.1245711444346,926.8967067079456,4.034779227918241,0,[]
+HoltWinters(trend=add),holtwinters,^NSEI,adjusted close price,1d,2026-08-03,2026-10-28,60,1290.6938671648988,1052.8958183382806,4.581683341062426,0,[]
+XGBoost recursive,xgboost,^NSEI,adjusted close price,1d,2026-08-03,2026-10-28,60,1117.6750549419069,903.5478190104167,3.933143479455951,0,[]

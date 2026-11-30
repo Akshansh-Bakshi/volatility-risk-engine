@@ -24,11 +24,12 @@ from src.forecasting.holtwinters import HoltWintersForecaster
 from src.forecasting.result import ForecastResult
 from src.forecasting.sarima import SARIMAForecaster
 from src.forecasting.split import make_split
-from src.forecasting.xgboost import XGBoostPriceForecaster
+from src.forecasting.xgboost import XGBoostPriceForecaster, tune_xgboost
 from src.utils.artifacts import write_artifact_bundles
 
 OUTPUT_DIR = Path("results/advanced_forecasting/nifty50")
 TEST_HORIZON = 60
+VALIDATION_HORIZON = 60
 logger = logging.getLogger(__name__)
 
 
@@ -76,7 +77,21 @@ def run_experiment(
         forecasts[model.model_name] = series
         metric_rows.append(evaluate_forecast(split.test_series, result).to_dict())
 
-    xgb = XGBoostPriceForecaster(config=xgboost_config)
+    if xgboost_config is None:
+        tuning = tune_xgboost(
+            split.train_series,
+            ticker=model_data.ticker,
+            validation_horizon=VALIDATION_HORIZON,
+        )
+        selected_config = tuning.selected_config
+        tuning_metadata = tuning.metadata()
+    else:
+        selected_config = xgboost_config
+        tuning_metadata = {
+            "method": "explicit configuration supplied by caller; no search",
+            "selected_configuration": xgboost_config,
+        }
+    xgb = XGBoostPriceForecaster(config=selected_config)
     xgb.fit(split.train_series)
     xgb_series = xgb.forecast(split.test_series.index).rename("XGBoost recursive")
     forecasts["XGBoost recursive"] = xgb_series
@@ -149,7 +164,7 @@ def run_experiment(
             "warmup_rows_dropped": 20,
         },
         "models": {
-            "xgboost": {"configuration": xgb.config, "version": xgb.xgboost_version, "forecast_strategy": "recursive; each prediction is appended to lag history"},
+            "xgboost": {"configuration": xgb.config, "version": xgb.xgboost_version, "forecast_strategy": "recursive; each prediction is appended to lag history", "tuning": tuning_metadata},
             "baselines": [
                 {"name": "ARIMA(1,1,0)", "configuration": {"order": [1, 1, 0]}},
                 {"name": "SARIMA(1,1,0)(1,0,0,5)", "configuration": {"order": [1, 1, 0], "seasonal_order": [1, 0, 0, 5]}},
@@ -157,7 +172,7 @@ def run_experiment(
             ],
         },
         "evaluation_metrics": {"definitions": {"rmse": "sqrt(mean((actual - forecast)^2))", "mae": "mean(abs(actual - forecast))", "mape": "100 * mean(abs(error / actual)); exact zero actuals excluded by shared evaluator"}, "caveat": "MAPE is scale-sensitive and unsuitable when actuals are zero or near zero; RMSE/MAE are primary."},
-        "test_data_policy": "The final holdout is not used for feature fitting, transformations, or hyperparameter selection. XGBoost test predictions are recursive.",
+        "test_data_policy": "The final holdout is not used for feature fitting, transformations, or hyperparameter selection. XGBoost validation and test predictions are recursive.",
         "duration_seconds": time.perf_counter() - started,
     }
     write_artifact_bundles({output_dir: {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import hashlib
 import json
 import logging
 from dataclasses import dataclass
@@ -21,12 +22,14 @@ from src.data.factory import create_market_data_loader
 from src.data.loader import MarketDataLoader
 from src.data.market_data import MarketData, MarketDataRequest
 from src.evaluation.unified import classify_volatility_regime, fz0_var_es_score, summarize_by_regime
-from src.exceptions import ConfigurationError, DataError, PreprocessingError
+from src.exceptions import ConfigurationError, DataError, PreprocessingError, StatisticsError
 from src.logging_config import PACKAGE_LOGGER_NAME, configure_logging
 from src.preprocessing.returns import build_return_series
 from src.preprocessing.return_series import ReturnSeries
-from src.risk.figures import plot_var_forecasts
-from src.statistics.dashboard import calculate_dashboard_metrics, insight_cards
+from src.risk.figures import plot_var_forecasts_interactive
+from src.utils.chart_theme import style_matplotlib_figure, style_plotly_figure
+from src.statistics.dashboard import DashboardMetrics, calculate_dashboard_metrics
+from src.statistics.diagnostics import ReturnDiagnostics, plot_acf, plot_pacf, run_all_diagnostics
 from src.statistics.descriptive import ReturnStats, compute_return_stats
 from src.statistics.profile import DatasetProfile, build_dataset_profile
 
@@ -110,10 +113,22 @@ class Stage13DashboardArtifacts:
     stress_metadata: dict[str, Any] | None
     status: str
     message: str
+    risk_status: str = "missing"
+    risk_message: str = "Stage 13A monitoring results are unavailable."
+    stress_status: str = "missing"
+    stress_message: str = "Stage 13B stress results are unavailable."
+
+    @property
+    def risk_available(self) -> bool:
+        return self.monitoring is not None and self.summary is not None and self.risk_metadata is not None and self.risk_status in {"ready", "stale"}
+
+    @property
+    def stress_available(self) -> bool:
+        return self.scenarios is not None and self.stress_metadata is not None and self.stress_status in {"ready", "stale"}
 
     @property
     def available(self) -> bool:
-        return all(value is not None for value in (self.monitoring, self.summary, self.risk_metadata, self.scenarios, self.stress_metadata))
+        return self.risk_available and self.stress_available
 
 
 def _metadata_is_stale(metadata: dict[str, Any], *, now: datetime, saved_at: datetime) -> bool:
@@ -139,82 +154,182 @@ def load_stage13_dashboard_artifacts(
     *,
     now: datetime | None = None,
 ) -> Stage13DashboardArtifacts:
-    """Read saved Stage 13 files and verify their schemas and recorded date ranges."""
+    """Validate Stage 13A monitoring and Stage 13B stress bundles independently."""
     risk_directory = RISK_MONITORING_RESULTS_DIR if risk_directory is None else risk_directory
     stress_directory = STRESS_TESTING_RESULTS_DIR if stress_directory is None else stress_directory
-    risk_paths = (risk_directory / "daily_risk_monitoring.csv", risk_directory / "risk_summary.json", risk_directory / "metadata.json")
-    stress_paths = (stress_directory / "scenario_results.csv", stress_directory / "metadata.json")
-    if any(not path.is_file() for path in (*risk_paths, *stress_paths)):
-        return Stage13DashboardArtifacts(None, None, None, None, None, "missing", "Stage 13 monitoring and stress results are not saved yet.")
+    current = now or datetime.now(timezone.utc)
+    risk_paths = (
+        risk_directory / "daily_risk_monitoring.csv",
+        risk_directory / "risk_summary.json",
+        risk_directory / "metadata.json",
+    )
+    stress_paths = (
+        stress_directory / "scenario_results.csv",
+        stress_directory / "metadata.json",
+    )
+    risk_result = _load_stage13_risk_bundle(risk_paths, now=current)
+    stress_result = _load_stage13_stress_bundle(stress_paths, now=current)
+
+    if len(risk_result) == 5:
+        monitoring, summary, risk_metadata, risk_status, risk_message = risk_result
+    else:
+        monitoring = summary = risk_metadata = None
+        risk_status, risk_message = risk_result
+    if len(stress_result) == 4:
+        scenarios, stress_metadata, stress_status, stress_message = stress_result
+    else:
+        scenarios = stress_metadata = None
+        stress_status, stress_message = stress_result
+
+    statuses = (risk_status, stress_status)
+    if "incomplete" in statuses:
+        status = "incomplete"
+        message = " | ".join(
+            f"{name}: {detail}"
+            for name, state, detail in (
+                ("Stage 13A", risk_status, risk_message),
+                ("Stage 13B", stress_status, stress_message),
+            )
+            if state == "incomplete"
+        )
+    elif "missing" in statuses:
+        status = "missing"
+        message = " | ".join(
+            f"{name}: {detail}"
+            for name, state, detail in (
+                ("Stage 13A", risk_status, risk_message),
+                ("Stage 13B", stress_status, stress_message),
+            )
+            if state == "missing"
+        )
+    elif "stale" in statuses:
+        status = "stale"
+        message = "One or more Stage 13 bundles use data or files older than 30 days."
+    else:
+        status = "ready"
+        message = "Stage 13A monitoring and Stage 13B stress artifacts loaded."
+    return Stage13DashboardArtifacts(
+        monitoring,
+        summary,
+        risk_metadata,
+        scenarios,
+        stress_metadata,
+        status,
+        message,
+        risk_status,
+        risk_message,
+        stress_status,
+        stress_message,
+    )
+
+
+def _load_stage13_risk_bundle(
+    paths: tuple[Path, Path, Path], *, now: datetime
+) -> tuple[str, str] | tuple[pd.DataFrame, dict[str, Any], dict[str, Any], str, str]:
+    labels = ("daily_risk_monitoring.csv", "risk_summary.json", "metadata.json")
+    missing = [label for path, label in zip(paths, labels, strict=True) if not path.is_file()]
+    if missing:
+        return "missing", "Missing files: " + ", ".join(missing) + "."
     try:
-        monitoring = pd.read_csv(risk_paths[0], parse_dates=["date"], index_col="date")
-        summary = json.loads(risk_paths[1].read_text(encoding="utf-8"))
-        risk_metadata = json.loads(risk_paths[2].read_text(encoding="utf-8"))
-        scenarios = pd.read_csv(stress_paths[0])
-        stress_metadata = json.loads(stress_paths[1].read_text(encoding="utf-8"))
-        levels = [int(round(float(level) * 100)) for level in risk_metadata["risk_configuration"]["confidence_levels"]]
-        volatility_column = f"realised_volatility_{int(risk_metadata['risk_configuration']['realised_volatility_window'])}d_annualised_pct"
-        risk_columns = {"log_return_pct", "realised_loss_pct", volatility_column, "drawdown_pct"}
+        monitoring = pd.read_csv(paths[0], parse_dates=["date"], index_col="date")
+        summary = json.loads(paths[1].read_text(encoding="utf-8"))
+        metadata = json.loads(paths[2].read_text(encoding="utf-8"))
+        if not isinstance(metadata, dict) or metadata.get("artifact_schema_version") != 1 or metadata.get("experiment") != "Stage 13A trailing historical risk monitoring":
+            raise ValueError("metadata is missing the supported schema version or Stage 13A experiment identifier")
+        if not isinstance(summary, dict):
+            raise ValueError("risk summary must be a JSON object")
+        configuration = metadata.get("risk_configuration")
+        data_metadata = metadata.get("data")
+        if not isinstance(configuration, dict) or not isinstance(data_metadata, dict):
+            raise ValueError("metadata is missing risk_configuration or data lineage")
+        levels = [int(round(float(level) * 100)) for level in configuration["confidence_levels"]]
+        if not levels:
+            raise ValueError("risk metadata contains no confidence levels")
+        volatility_column = f"realised_volatility_{int(configuration['realised_volatility_window'])}d_annualised_pct"
+        required = {"log_return_pct", "realised_loss_pct", volatility_column, "drawdown_pct"}
         for level in levels:
-            risk_columns.update({f"historical_var_{level}_pct", f"historical_es_{level}_pct", f"historical_breach_{level}"})
+            required.update({
+                f"historical_var_{level}_pct",
+                f"historical_es_{level}_pct",
+                f"historical_breach_{level}",
+            })
         if not isinstance(monitoring.index, pd.DatetimeIndex) or monitoring.empty or monitoring.index.hasnans or monitoring.index.has_duplicates or not monitoring.index.is_monotonic_increasing:
-            raise ValueError("risk-monitoring dates must be present, unique, and chronological")
-        if not risk_columns.issubset(monitoring.columns):
-            raise ValueError("risk-monitoring columns do not match the Stage 13 schema")
-        numeric = monitoring.select_dtypes(include=["number"]).to_numpy(dtype="float64")
-        if np.isinf(numeric).any():
-            raise ValueError("risk-monitoring series contain infinite values")
-        if not isinstance(summary, dict) or not isinstance(risk_metadata, dict) or risk_metadata.get("artifact_schema_version") != 1 or risk_metadata.get("experiment") != "Stage 13A trailing historical risk monitoring":
-            raise ValueError("risk-monitoring metadata is invalid")
-        evaluation = summary
-        risk_configuration = risk_metadata["risk_configuration"]
-        if not isinstance(risk_configuration, dict) or not isinstance(risk_metadata["data"], dict):
-            raise ValueError("risk-monitoring metadata is incomplete")
+            raise ValueError("monitoring dates must be present, unique, and chronological")
+        if not required.issubset(monitoring.columns):
+            raise ValueError("monitoring columns do not match the Stage 13A schema")
+        if np.isinf(monitoring.select_dtypes(include=["number"]).to_numpy(dtype="float64")).any():
+            raise ValueError("monitoring series contain infinite values")
         if not isinstance(summary.get("latest"), dict) or not isinstance(summary.get("breaches"), dict):
-            raise ValueError("risk summary is incomplete")
+            raise ValueError("risk summary is missing latest values or breach statistics")
         if not np.isfinite(float(summary["maximum_drawdown_pct"])):
-            raise ValueError("risk summary contains a non-finite drawdown")
+            raise ValueError("risk summary contains a non-finite maximum drawdown")
         for level in levels:
-            if str(level) not in summary["breaches"]:
-                raise ValueError("risk summary is missing a confidence level")
-            for key in ("all_count", "all_rate", "recent_count", "recent_rate", "recent_observations"):
-                if key not in summary["breaches"][str(level)]:
-                    raise ValueError("risk summary breach statistics are incomplete")
-        if monitoring.index[0].date().isoformat() != evaluation["start"] or monitoring.index[-1].date().isoformat() != evaluation["end"]:
-            raise ValueError("risk-monitoring dates do not match summary metadata")
-        stress_columns = {"scenario_name", "scenario_type", "scenario_start", "scenario_end", "assumptions", "starting_value", "loss_amount", "loss_pct", "stressed_value", "asset_simple_returns", "asset_contributions"}
-        if scenarios.empty or not stress_columns.issubset(scenarios.columns):
-            raise ValueError("stress scenario columns do not match the Stage 13 schema")
-        stress_numeric = scenarios[["starting_value", "loss_amount", "loss_pct", "stressed_value"]].to_numpy(dtype="float64")
-        if not np.isfinite(stress_numeric).all():
-            raise ValueError("stress scenarios contain incomplete or non-finite values")
-        if not isinstance(stress_metadata, dict) or stress_metadata.get("artifact_schema_version", 1) != 1 or stress_metadata.get("experiment") != "Stage 13B historical and hypothetical portfolio stress scenarios":
-            raise ValueError("stress metadata is invalid")
-        portfolio = stress_metadata.get("portfolio")
-        if not isinstance(portfolio, dict) or not {"name", "currency", "starting_value", "weights", "scope_note"}.issubset(portfolio):
-            raise ValueError("stress portfolio metadata is incomplete")
-        current = now or datetime.now(timezone.utc)
-        saved_at = min(datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc) for path in (*risk_paths, *stress_paths))
-        stale = _metadata_is_stale(risk_metadata, now=current, saved_at=saved_at) or _metadata_is_stale(stress_metadata, now=current, saved_at=saved_at)
+            stats = summary["breaches"].get(str(level))
+            if not isinstance(stats, dict) or not {"all_count", "all_rate", "recent_count", "recent_rate", "recent_observations"}.issubset(stats):
+                raise ValueError(f"risk summary is missing {level}% breach statistics")
+        if monitoring.index[0].date().isoformat() != summary["start"] or monitoring.index[-1].date().isoformat() != summary["end"]:
+            raise ValueError("monitoring dates do not match risk summary")
+        saved_at = min(datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc) for path in paths)
+        stale = _metadata_is_stale(metadata, now=now, saved_at=saved_at)
         status = "stale" if stale else "ready"
-        message = "Saved Stage 13 results are older than 30 days; rerun the experiment to refresh them." if stale else "Saved Stage 13 results loaded."
-        return Stage13DashboardArtifacts(monitoring, summary, risk_metadata, scenarios, stress_metadata, status, message)
+        message = "Stage 13A results are older than 30 days; rerun the Stage 13 experiment." if stale else "Stage 13A monitoring artifacts loaded."
+        return monitoring, summary, metadata, status, message
     except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, json.JSONDecodeError, pd.errors.ParserError) as exc:
-        logger.warning("Saved Stage 13 artifacts are invalid: %s", exc)
-        return Stage13DashboardArtifacts(None, None, None, None, None, "incomplete", "Saved Stage 13 artifacts are incomplete or invalid.")
+        logger.warning("Saved Stage 13A monitoring artifacts are invalid: %s", exc)
+        return "incomplete", f"Invalid Stage 13A artifacts: {exc}."
 
 
-def _render_stage13_risk_monitoring() -> None:
-    """Present saved rolling-risk and stress outputs without fitting models."""
-    artifacts = load_stage13_dashboard_artifacts()
-    if not artifacts.available:
-        st.caption(artifacts.message)
+def _load_stage13_stress_bundle(
+    paths: tuple[Path, Path], *, now: datetime
+) -> tuple[str, str] | tuple[pd.DataFrame, dict[str, Any], str, str]:
+    labels = ("scenario_results.csv", "metadata.json")
+    missing = [label for path, label in zip(paths, labels, strict=True) if not path.is_file()]
+    if missing:
+        return "missing", "Missing files: " + ", ".join(missing) + "."
+    try:
+        scenarios = pd.read_csv(paths[0])
+        metadata = json.loads(paths[1].read_text(encoding="utf-8"))
+        if not isinstance(metadata, dict) or metadata.get("artifact_schema_version") != 1 or metadata.get("experiment") != "Stage 13B historical and hypothetical portfolio stress scenarios":
+            raise ValueError("metadata is missing the supported schema version or Stage 13B experiment identifier")
+        required = {
+            "scenario_name", "scenario_type", "scenario_start", "scenario_end", "assumptions",
+            "starting_value", "loss_amount", "loss_pct", "stressed_value",
+            "asset_simple_returns", "asset_contributions",
+        }
+        if scenarios.empty or not required.issubset(scenarios.columns):
+            raise ValueError("scenario columns do not match the Stage 13B schema")
+        scenario_types = set(scenarios["scenario_type"].dropna().unique())
+        if scenario_types != {"historical", "hypothetical"}:
+            raise ValueError("scenario results must contain historical and hypothetical scenario types")
+        numeric = scenarios[["starting_value", "loss_amount", "loss_pct", "stressed_value"]].to_numpy(dtype="float64")
+        if not np.isfinite(numeric).all():
+            raise ValueError("scenario results contain missing or non-finite values")
+        portfolio = metadata.get("portfolio")
+        if not isinstance(portfolio, dict) or not {"name", "currency", "starting_value", "weights", "scope_note"}.issubset(portfolio):
+            raise ValueError("metadata is missing required portfolio details")
+        saved_at = min(datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc) for path in paths)
+        stale = _metadata_is_stale(metadata, now=now, saved_at=saved_at)
+        status = "stale" if stale else "ready"
+        message = "Stage 13B results are older than 30 days; rerun the Stage 13 experiment." if stale else "Stage 13B stress artifacts loaded."
+        return scenarios, metadata, status, message
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, json.JSONDecodeError, pd.errors.ParserError) as exc:
+        logger.warning("Saved Stage 13B stress artifacts are invalid: %s", exc)
+        return "incomplete", f"Invalid Stage 13B artifacts: {exc}."
+
+def _render_stage13_risk_monitoring(artifacts: Stage13DashboardArtifacts | None = None) -> None:
+    """Present saved rolling-risk outputs without fitting models."""
+    if artifacts is None:
+        artifacts = load_stage13_dashboard_artifacts()
+    if not artifacts.risk_available:
+        if artifacts.risk_status == "incomplete":
+            st.error(artifacts.risk_message)
+        elif artifacts.risk_status == "missing":
+            st.info(artifacts.risk_message)
         return
-    if artifacts.status == "stale":
-        st.warning(artifacts.message)
+    if artifacts.risk_status == "stale":
+        st.warning(artifacts.risk_message)
     assert artifacts.monitoring is not None and artifacts.summary is not None
-    assert artifacts.risk_metadata is not None and artifacts.scenarios is not None
-    assert artifacts.stress_metadata is not None
+    assert artifacts.risk_metadata is not None
     frame, summary, risk_meta = artifacts.monitoring, artifacts.summary, artifacts.risk_metadata
     risk_config = risk_meta["risk_configuration"]
     volatility_name = f"realised_volatility_{risk_config['realised_volatility_window']}d_annualised_pct"
@@ -236,15 +351,15 @@ def _render_stage13_risk_monitoring() -> None:
     from plotly.subplots import make_subplots
 
     chart = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.12, subplot_titles=("Trailing realised volatility (annualised)", "Prior-window historical VaR and Expected Shortfall"))
-    chart.add_trace(go.Scatter(x=frame.index, y=frame[volatility_name], name="Realised volatility", line={"color": "#40c4a0"}), row=1, col=1)
-    palette = {95: ("#f2b84b", "#ff7188"), 99: ("#8b9eff", "#d783ff")}
+    chart.add_trace(go.Scatter(x=frame.index, y=frame[volatility_name], name="Realised volatility", line={"color": "#2563EB", "width": 2}), row=1, col=1)
+    palette = {95: ("#2563EB", "#2563EB"), 99: ("#0D9488", "#0D9488")}
     for level in risk_levels:
-        var_color, es_color = palette.get(level, ("#f2b84b", "#ff7188"))
-        chart.add_trace(go.Scatter(x=frame.index, y=frame[f"historical_var_{level}_pct"], name=f"VaR {level}%", line={"color": var_color}), row=2, col=1)
-        chart.add_trace(go.Scatter(x=frame.index, y=frame[f"historical_es_{level}_pct"], name=f"ES {level}%", line={"color": es_color, "dash": "dot"}), row=2, col=1)
+        var_color, es_color = palette.get(level, ("#2563EB", "#0D9488"))
+        chart.add_trace(go.Scatter(x=frame.index, y=frame[f"historical_var_{level}_pct"], name=f"VaR {level}%", line={"color": var_color, "dash": "solid" if level == 95 else "dash"}), row=2, col=1)
+        chart.add_trace(go.Scatter(x=frame.index, y=frame[f"historical_es_{level}_pct"], name=f"ES {level}% · dotted", line={"color": es_color, "dash": "dot" if level == 95 else "dashdot", "width": 1.6}), row=2, col=1)
     chart.update_yaxes(title_text="Annualised volatility (%)", row=1, col=1)
     chart.update_yaxes(title_text="Loss threshold (% log return)", row=2, col=1)
-    chart.update_layout(height=560, margin={"l": 10, "r": 10, "t": 45, "b": 10}, paper_bgcolor="#0b1220", plot_bgcolor="#0b1220", font={"color": "#dbe6f5"}, legend={"orientation": "h"})
+    _style_plotly_figure(chart, height=560, margin={"l": 10, "r": 10, "t": 45, "b": 10}, legend={"orientation": "h", "y": 1.04})
     st.plotly_chart(chart, use_container_width=True, config={"displaylogo": False})
 
     breach_rows = []
@@ -258,13 +373,13 @@ def _render_stage13_risk_monitoring() -> None:
         breach_rows.append({
             "Confidence": f"{level}%",
             "All-period breaches": stats["all_count"],
-            "All-period rate": stats["all_rate"],
-            "Expected rate": tail_probability,
-            "Kupiec p": coverage_test.p_value,
-            "Independence p": independence_test.p_value,
-            "Conditional coverage p": conditional_test.p_value,
+            "All-period rate": f"{stats['all_rate']:.2%}",
+            "Expected rate": f"{tail_probability:.2%}",
+            "Kupiec p": f"{coverage_test.p_value:.4f}",
+            "Independence p": f"{independence_test.p_value:.4f}",
+            "Conditional coverage p": f"{conditional_test.p_value:.4f}",
             "Recent breaches": stats["recent_count"],
-            "Recent rate": stats["recent_rate"],
+            "Recent rate": f"{stats['recent_rate']:.2%}",
             "Recent valid observations": stats["recent_observations"],
         })
     st.dataframe(pd.DataFrame(breach_rows), hide_index=True, use_container_width=True)
@@ -274,24 +389,70 @@ def _render_stage13_risk_monitoring() -> None:
         "Drawdown uses adjusted close versus its running peak. All-period tests use the Stage 13 rolling historical VaR breaches; Kupiec tests unconditional coverage, Christoffersen tests independence, and conditional coverage combines both. These asymptotic tests have low power for rare breaches and are descriptive for this one sample."
     )
 
-    st.markdown("#### Stress scenarios")
+def _render_stress_scenarios(artifacts: Stage13DashboardArtifacts | None = None) -> None:
+    """Present saved Stage 13 historical and hypothetical stress scenarios."""
+    if artifacts is None:
+        artifacts = load_stage13_dashboard_artifacts()
+    if not artifacts.stress_available:
+        if artifacts.stress_status == "incomplete":
+            st.error(artifacts.stress_message)
+        elif artifacts.stress_status == "missing":
+            st.info(artifacts.stress_message)
+        return
+    if artifacts.stress_status == "stale":
+        st.warning(artifacts.stress_message)
+    assert artifacts.scenarios is not None and artifacts.stress_metadata is not None
     stress = artifacts.scenarios
     portfolio = artifacts.stress_metadata["portfolio"]
     st.caption(
         f"{portfolio['name']} · starting value {portfolio['currency']} {portfolio['starting_value']:,.0f} · "
         f"weights {portfolio['weights']} · {portfolio['scope_note']}"
     )
-    view = stress.loc[:, ["scenario_name", "scenario_type", "scenario_start", "scenario_end", "assumptions", "starting_value", "loss_amount", "loss_pct", "stressed_value", "asset_simple_returns", "asset_contributions"]].rename(columns={
+    fields = ["scenario_name", "scenario_type", "scenario_start", "scenario_end", "assumptions", "starting_value", "loss_amount", "loss_pct", "stressed_value", "asset_simple_returns", "asset_contributions"]
+    labels = {
         "scenario_name": "Scenario", "scenario_type": "Type", "scenario_start": "Start", "scenario_end": "End",
         "assumptions": "Assumptions", "starting_value": "Starting value", "loss_amount": "Loss", "loss_pct": "Loss (%)",
         "stressed_value": "Stressed value", "asset_simple_returns": "Asset simple returns", "asset_contributions": "Asset loss contributions",
-    })
-    st.dataframe(view, hide_index=True, use_container_width=True)
-    stress_chart = go.Figure(go.Bar(x=stress["scenario_name"], y=stress["loss_amount"], marker_color=["#ff7188" if kind == "historical" else "#f2b84b" for kind in stress["scenario_type"]]))
-    stress_chart.add_hline(y=0, line_color="#9eb1cb", line_width=1)
-    stress_chart.update_layout(title="Scenario loss in portfolio currency (negative values indicate gains)", height=360, margin={"l": 10, "r": 10, "t": 55, "b": 100}, paper_bgcolor="#0b1220", plot_bgcolor="#0b1220", font={"color": "#dbe6f5"}, xaxis={"tickangle": -35}, yaxis_title=f"Loss ({portfolio['currency']})")
-    st.plotly_chart(stress_chart, use_container_width=True, config={"displaylogo": False})
-    st.caption("Historical scenarios are observed one- and five-session return windows. Hypothetical declines are deterministic what-if shocks with no probability claim. Results assume fully invested long-only buy-and-hold weights and exclude fees, cash flows, leverage, and rebalancing.")
+    }
+    historical = stress.loc[stress["scenario_type"] == "historical"]
+    hypothetical = stress.loc[stress["scenario_type"] == "hypothetical"]
+    for title, frame, color, note in (
+        (
+            "Historical stress windows",
+            historical,
+            "#DC2626",
+            "Observed worst one- and five-session windows from the selected historical sample.",
+        ),
+        (
+            "Hypothetical portfolio shocks",
+            hypothetical,
+            "#DC2626",
+            "Deterministic what-if shocks; they carry no probability claim.",
+        ),
+    ):
+        st.markdown(f"#### {title}")
+        st.caption(note)
+        st.dataframe(frame.loc[:, fields].rename(columns=labels), hide_index=True, use_container_width=True)
+        chart = go.Figure(
+            go.Bar(
+                x=frame["scenario_name"],
+                y=frame["loss_amount"],
+                marker_color=color,
+                hovertemplate="%{x}<br>Portfolio loss: %{y:,.0f} " + portfolio["currency"] + "<extra></extra>",
+            )
+        )
+        chart.add_hline(y=0, line_color="#64748B", line_width=1)
+        chart.update_layout(
+            title=f"{title} · portfolio impact",
+            xaxis={"tickangle": -25},
+            yaxis_title=f"Loss ({portfolio['currency']})",
+        )
+        _style_plotly_figure(chart, height=350, margin={"l": 18, "r": 16, "t": 52, "b": 80})
+        st.plotly_chart(chart, use_container_width=True, config={"displaylogo": False})
+    st.caption(
+        "Portfolio impact assumes fully invested long-only buy-and-hold weights and excludes fees, "
+        "cash flows, leverage and rebalancing."
+    )
 
 
 def load_forecast_dashboard_artifacts(
@@ -304,7 +465,13 @@ def load_forecast_dashboard_artifacts(
     paths = (directory / "daily_forecasts.csv", directory / "evaluation_metrics.csv", directory / "metadata.json")
     missing = [path.name for path in paths if not path.is_file()]
     if missing:
-        return ForecastDashboardArtifacts(None, None, None, "missing", "Stage 12A forecasts are not available yet.")
+        return ForecastDashboardArtifacts(
+            None,
+            None,
+            None,
+            "missing",
+            "Stage 12A results are missing required file(s): " + ", ".join(missing) + ".",
+        )
     try:
         forecasts = pd.read_csv(paths[0], parse_dates=["date"], index_col="date")
         metrics = pd.read_csv(paths[1])
@@ -324,7 +491,7 @@ def load_forecast_dashboard_artifacts(
         if not required_metrics.issubset(set(metrics.columns)) or metrics.empty:
             raise ValueError("evaluation metrics are empty or incomplete")
         if not isinstance(metadata, dict) or metadata.get("artifact_schema_version") != 1 or metadata.get("experiment") != "Stage 12A recursive XGBoost adjusted-close forecasting":
-            raise ValueError("metadata does not identify the Stage 12A experiment")
+            raise ValueError("metadata is missing the supported schema version or Stage 12A experiment identifier")
         if not np.isfinite(metrics[["rmse", "mae", "mape"]].to_numpy(dtype="float64")).all():
             raise ValueError("evaluation metrics contain missing or non-finite values")
         expected_models = {"XGBoost recursive", "ARIMA(1,1,0)", "SARIMA(1,1,0)(1,0,0,5)", "HoltWinters(trend=add)"}
@@ -342,32 +509,70 @@ def load_forecast_dashboard_artifacts(
         return ForecastDashboardArtifacts(forecasts, metrics, metadata, status, message)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, json.JSONDecodeError, pd.errors.ParserError) as exc:
         logger.warning("Saved Stage 12A forecast artifacts are invalid: %s", exc)
-        return ForecastDashboardArtifacts(None, None, None, "incomplete", "Saved Stage 12A artifacts are incomplete or invalid.")
+        return ForecastDashboardArtifacts(
+            None,
+            None,
+            None,
+            "incomplete",
+            f"Saved Stage 12A artifacts are invalid: {exc}. Rerun scripts.run_stage12a_xgboost to rebuild the complete bundle.",
+        )
 
 
-def _render_forecasting() -> None:
+def _render_forecasting(artifacts: ForecastDashboardArtifacts | None = None) -> None:
     """Present the saved Stage 12A experiment; rerenders never train models."""
-    artifacts = load_forecast_dashboard_artifacts()
+    if artifacts is None:
+        artifacts = load_forecast_dashboard_artifacts()
     if not artifacts.available:
-        st.info(artifacts.message) if artifacts.status == "missing" else st.warning(artifacts.message)
+        if artifacts.status == "missing":
+            st.info(artifacts.message)
+        else:
+            st.warning(artifacts.message)
         return
     if artifacts.status == "stale":
         st.warning(artifacts.message)
     assert artifacts.forecasts is not None and artifacts.metrics is not None and artifacts.metadata is not None
     forecasts, metrics, metadata = artifacts.forecasts, artifacts.metrics, artifacts.metadata
     evaluation = metadata["evaluation"]
-    st.markdown("#### Saved NIFTY 50 adjusted-close forecast comparison")
+    st.markdown("#### Forecast comparison")
+    horizon = evaluation.get("horizon_sessions")
     st.caption(
-        f"{evaluation['start']} to {evaluation['end']} · {evaluation['observations']} sessions · "
+        f"{metadata['experiment']} · {evaluation['start']} to {evaluation['end']} · "
+        f"{evaluation['observations']} observations · horizon {horizon if horizon is not None else 'unspecified'} sessions · "
         f"XGBoost {metadata['models']['xgboost']['version']} · recursive test forecast"
     )
+    tuning = metadata["models"]["xgboost"].get("tuning")
+    if isinstance(tuning, dict):
+        validation_count = tuning.get("validation_observations", "unspecified")
+        selected = tuning.get("selected_configuration", {})
+        if isinstance(selected, dict) and {"n_estimators", "max_depth", "random_state"}.issubset(selected):
+            st.caption(
+                f"XGBoost tuning validation (recursive, before the final holdout): "
+                f"{tuning['validation_start']} to {tuning['validation_end']} "
+                f"({validation_count} sessions) · selected {selected['n_estimators']} trees, "
+                f"depth {selected['max_depth']}, seed {selected['random_state']}."
+            )
+        else:
+            st.caption(
+                f"XGBoost tuning validation (recursive, before the final holdout): "
+                f"{tuning['validation_start']} to {tuning['validation_end']} "
+                f"({validation_count} sessions)."
+            )
+    st.caption(
+        f"Final untouched holdout: {evaluation['start']} to {evaluation['end']} "
+        f"({evaluation['observations']} sessions); excluded from candidate selection."
+    )
     chart = go.Figure()
-    chart.add_trace(go.Scatter(x=forecasts.index, y=forecasts["actual"], name="Actual", line={"color": "#dbe6f5"}))
-    for name, color in (("XGBoost recursive", "#40c4a0"), ("ARIMA(1,1,0)", "#f2b84b"), ("SARIMA(1,1,0)(1,0,0,5)", "#8b9eff"), ("HoltWinters(trend=add)", "#ff7188")):
-        chart.add_trace(go.Scatter(x=forecasts.index, y=forecasts[name], name=name, line={"color": color}))
-    chart.update_layout(height=380, margin={"l": 10, "r": 10, "t": 20, "b": 10}, paper_bgcolor="#0b1220", plot_bgcolor="#0b1220", font={"color": "#dbe6f5"}, yaxis_title="Adjusted close price")
+    chart.add_trace(go.Scatter(x=forecasts.index, y=forecasts["actual"], name="Actual", line={"color": "#17263D", "width": 2.2}))
+    for name, color, dash in (("XGBoost recursive", "#2563EB", "solid"), ("ARIMA(1,1,0)", "#0D9488", "dash"), ("SARIMA(1,1,0)(1,0,0,5)", "#475569", "dot"), ("HoltWinters(trend=add)", "#0D9488", "dashdot")):
+        chart.add_trace(go.Scatter(x=forecasts.index, y=forecasts[name], name=name, line={"color": color, "dash": dash}))
+    chart.update_layout(title="Actual versus model forecasts", yaxis_title="Adjusted close price")
+    _style_plotly_figure(chart, height=410, margin={"l": 10, "r": 10, "t": 72, "b": 10}, legend={"orientation": "h", "y": 1.08})
     st.plotly_chart(chart, use_container_width=True, config={"displaylogo": False})
     display = metrics.loc[:, ["model_name", "rmse", "mae", "mape"]].rename(columns={"model_name": "Model", "rmse": "RMSE", "mae": "MAE", "mape": "MAPE (%)"})
+    display = display.copy()
+    for column in ("RMSE", "MAE"):
+        display[column] = display[column].map(lambda value: f"{value:,.2f}")
+    display["MAPE (%)"] = display["MAPE (%)"].map(lambda value: f"{value:.2f}%")
     st.dataframe(display, hide_index=True, use_container_width=True)
     st.caption("RMSE and MAE use price units. MAPE is secondary and can mislead when targets are near zero. Scores describe this one held-out window only.")
 
@@ -537,7 +742,7 @@ def load_var_dashboard_artifacts(
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, json.JSONDecodeError, pd.errors.ParserError) as exc:
         return VaRDashboardArtifacts(
             None, None, None, None, "incomplete",
-            f"Saved Stage 10 results could not be displayed because they are incomplete or invalid ({exc}).",
+            f"Saved Stage 10 artifacts are invalid: {exc}. Rerun python -m scripts.run_stage10_var_backtesting to rebuild the bundle.",
         )
 
 
@@ -576,6 +781,36 @@ def _format_metric(value: float | None, suffix: str = "", decimals: int = 2) -> 
     return "N/A" if value is None or not pd.notna(value) else f"{value:,.{decimals}f}{suffix}"
 
 
+def _diagnostics_cache_key(returns: ReturnSeries) -> str:
+    digest = hashlib.sha256()
+    digest.update(pd.util.hash_pandas_object(returns.percent, index=True).to_numpy().tobytes())
+    digest.update(pd.util.hash_pandas_object(returns.spans_gap, index=True).to_numpy().tobytes())
+    digest.update(returns.ticker.encode("utf-8"))
+    return digest.hexdigest()
+
+
+@st.cache_data(show_spinner=False)
+def _cached_return_diagnostics(
+    _returns: ReturnSeries,
+    cache_key: str,
+) -> tuple[ReturnDiagnostics, Any, Any, Any]:
+    """Cache existing diagnostics and plots by the selected return sample."""
+    del cache_key  # Streamlit includes it in the cache key; the return object is intentionally unhashed.
+    diagnostics = run_all_diagnostics(_returns)
+    lags = min(40, max(1, len(_returns.percent) // 2 - 1))
+    return (
+        diagnostics,
+        plot_acf(_returns, lags=lags),
+        plot_pacf(_returns, lags=lags),
+        plot_acf(_returns, lags=lags, squared=True),
+    )
+
+
+def _style_matplotlib_figure(figure: Any) -> None:
+    """Apply the dashboard light palette to the existing diagnostic figures."""
+    style_matplotlib_figure(figure)
+
+
 def _price_unit(ticker: str) -> str:
     if ticker in {"^NSEI", "^BSESN", "^GSPC"}:
         return "index points"
@@ -589,44 +824,60 @@ def _price_unit(ticker: str) -> str:
 def _apply_visual_style() -> None:
     st.markdown(
         """<style>
-        .stApp { background: #0b1220; color: #e6edf7; }
-        [data-testid="stHeader"] { background: rgba(11,18,32,.94); }
-        [data-testid="stSidebar"] { background: #101a2b; }
-        .block-container { padding-top: 1.1rem; padding-bottom: 1rem; max-width: 1680px; }
-        section[data-testid="stSidebar"], section[data-testid="stSidebar"] > div {
-            width: 16rem !important; min-width: 16rem !important; max-width: 16rem !important;
-        }
-        h1, h2, h3 { color: #f3f7ff; letter-spacing: -0.02em; }
-        div[data-testid="stMetric"] { background: #111d30; border: 1px solid #24344d;
-            padding: .7rem .8rem; border-radius: 12px; height: 112px; box-sizing: border-box;
-            display: flex; flex-direction: column; justify-content: space-between; overflow: hidden; }
-        div[data-testid="stMetricLabel"] { color: #a9bad1; min-height: 1.6rem; font-size: .82rem; }
-        div[data-testid="stMetricValue"] { color: #f4f8ff; font-size: clamp(1.15rem, 1.4vw, 1.55rem); white-space: nowrap; }
-        div[role="radiogroup"] { gap: .6rem; }
-        .asset-symbol { color: #a8bad4; font-size: .95rem; }
-        .status-dot { color: #52d6a1; font-size: 1.05rem; }
-        .product-header { display:flex; align-items:center; justify-content:space-between; gap:1rem; margin:.2rem 0 .25rem; }
-        .product-title { color:#f3f7ff; font-size:2rem; font-weight:700; line-height:1.15; letter-spacing:-.035em; }
-        .product-subtitle { color:#a9bad1; font-size:1.15rem; margin-top:.25rem; }
-        .data-status { flex:0 0 auto; border:1px solid #245743; background:#10291f; color:#86e3b6;
+        :root { color-scheme: light; }
+        .stApp { background: #F6F8FB; color: #17263D; }
+        [data-testid="stHeader"] { background: rgba(246,248,251,.96); }
+        [data-testid="stSidebar"] { background: #FFFFFF; border-right: 1px solid #E2E8F0; }
+        [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p,
+        [data-testid="stSidebar"] label { color: #17263D; }
+        .block-container { padding: 1.25rem 2rem 2rem; max-width: 1680px; }
+        h1, h2, h3, h4 { color: #17263D; letter-spacing: -.02em; }
+        h1 { font-size: 1.72rem; } h2 { font-size: 1.32rem; } h3, h4 { font-size: 1.02rem; }
+        [data-testid="stCaptionContainer"] { color: #64748B; }
+        div[data-testid="stMetric"] { background: #FFFFFF; border: 1px solid #E2E8F0;
+            box-shadow: 0 2px 8px rgba(23,38,61,.03); padding: .65rem .8rem; border-radius: 10px;
+            min-height: 88px; box-sizing: border-box; display: flex; flex-direction: column;
+            justify-content: space-between; }
+        div[data-testid="stMetricLabel"] { color: #64748B; min-height: 1.6rem; font-size: .76rem; font-weight: 550; }
+        div[data-testid="stMetricValue"] { color: #17263D; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+            font-size: clamp(.95rem, 1.15vw, 1.28rem); font-variant-numeric: tabular-nums; white-space: normal; overflow-wrap: anywhere; }
+        div[data-testid="stMetricDelta"] { font-size: .78rem; }
+        [data-testid="stSidebar"] [data-testid="stRadio"] > label { color:#64748B; font-size:.68rem;
+            text-transform:uppercase; letter-spacing:.1em; font-weight:700; }
+        [data-testid="stSidebar"] div[role="radiogroup"] { gap:.2rem; }
+        [data-testid="stSidebar"] div[role="radiogroup"] label { padding:.48rem .58rem; border:1px solid transparent;
+            border-radius:8px; color:#17263D; min-height:2.35rem; }
+        [data-testid="stSidebar"] div[role="radiogroup"] label:hover { background:#FFFFFF; border-color:#E2E8F0; }
+        [data-testid="stSidebar"] div[role="radiogroup"] label:focus-within { outline:2px solid #2563EB; outline-offset:1px; }
+        [data-testid="stSidebar"] div[role="radiogroup"] label:has(input:checked) { background:#EFF6FF;
+            border-color:#BFDBFE; color:#1D4ED8; }
+        div[data-testid="stDataFrame"] { border: 1px solid #E2E8F0; border-radius: 10px; }
+        .asset-symbol { color: #64748B; font-size: .95rem; }
+        .status-dot { color: #0D9488; font-size: .8rem; }
+        .product-header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:1rem; margin:.2rem 0 .5rem; }
+        .product-title { color:#17263D; font-size:1.38rem; font-weight:750; line-height:1.15; letter-spacing:.08em; }
+        .sidebar-brand { padding:.15rem 0 .7rem; margin-bottom:.6rem; border-bottom:1px solid #E2E8F0; }
+        .sidebar-brand-title { color:#17263D; font-size:.95rem; font-weight:750; letter-spacing:.07em; }
+        .sidebar-brand-subtitle { color:#64748B; font-size:.72rem; line-height:1.35; margin-top:.2rem; }
+        [data-testid="stSidebar"] [data-testid="stForm"] { border:0; padding:0; }
+        .product-subtitle { color:#64748B; font-size:.9rem; margin-top:.35rem; letter-spacing:.015em; }
+        .data-status { flex:0 0 auto; border:1px solid #BFDBFE; background:#EFF6FF; color:#1D4ED8;
             border-radius:999px; padding:.45rem .8rem; font-size:.8rem; font-weight:650; }
-        .metadata-strip { display:flex; flex-wrap:wrap; align-items:center; gap:.45rem .9rem; color:#b6c5d9;
-            border-top:1px solid #24344d; border-bottom:1px solid #24344d; padding:.55rem .1rem;
+        .metadata-strip { display:flex; flex-wrap:wrap; align-items:center; gap:.45rem .9rem; color:#64748B;
+            border-top:1px solid #E2E8F0; border-bottom:1px solid #E2E8F0; padding:.65rem .1rem;
             margin:.55rem 0 .8rem; font-size:.84rem; }
-        .metadata-strip strong { color:#f3f7ff; }
+        .metadata-strip strong { color:#17263D; }
         .health-line { border-radius:10px; padding:.65rem .8rem; min-height:2.7rem; line-height:1.4;
-            background:#111d30; border:1px solid #24344d; color:#c2d0e2; }
-        .health-good { color:#78dba9; font-weight:700; margin-right:.45rem; }
-        .health-clear { color:#78dba9; font-weight:700; margin-right:.45rem; }
-        .health-attention { color:#f0c277; font-weight:700; margin-right:.45rem; }
-        .insight-card { height:136px; box-sizing:border-box; overflow:hidden; display:flex; flex-direction:column;
-            justify-content:space-between; padding:13px 14px; border:1px solid #2a3a54; border-radius:12px;
-            background:linear-gradient(145deg,#142238,#101a2b); }
-        .insight-label { color:#9eb1cb; font-size:.69rem; letter-spacing:.075em; font-weight:700;
-            line-height:1.25; min-height:1.2rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-        .insight-value { color:#f4f8ff; font-size:clamp(1.4rem,1.75vw,1.9rem); font-weight:700;
-            line-height:1.15; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-        .insight-note { color:#a9bad1; font-size:.78rem; line-height:1.25; min-height:1rem; }
+            background:#FFFFFF; border:1px solid #E2E8F0; color:#17263D; }
+        .health-good { color:#0D9488; font-weight:700; margin-right:.45rem; }
+        .health-clear { color:#0D9488; font-weight:700; margin-right:.45rem; }
+        .health-attention { color:#92400E; font-weight:700; margin-right:.45rem; }
+        .section-heading { margin:.7rem 0 .1rem; color:#17263D; font-size:1.28rem; font-weight:700; letter-spacing:-.02em; }
+        .section-context { margin:0 0 .85rem; color:#64748B; font-size:.88rem; }
+        .section-kicker { margin:1rem 0 .45rem; color:#64748B; font-size:.68rem; font-weight:700;
+            letter-spacing:.11em; text-transform:uppercase; }
+        @media (max-width: 900px) { .block-container { padding: 1rem .85rem 1.5rem; }
+            .product-header { align-items:flex-start; flex-direction:column; } }
         </style>""",
         unsafe_allow_html=True,
     )
@@ -641,7 +892,7 @@ def _price_figure(data: SynopsisData) -> go.Figure:
             y=frame["close"],
             mode="lines",
             name="Close",
-            line={"color": "#43a5ff", "width": 2},
+            line={"color": "#2563EB", "width": 2.1},
             hovertemplate=(
                 "%{x|%d %b %Y}<br>Close: %{y:,.2f} " + unit + "<extra></extra>"
             ),
@@ -651,53 +902,55 @@ def _price_figure(data: SynopsisData) -> go.Figure:
         title=f"{data.profile.ticker} · Historical price",
         xaxis_title=None,
         yaxis_title=f"Price ({unit or 'units'})",
-        height=340,
-        margin={"l": 18, "r": 18, "t": 48, "b": 18},
+        height=360,
+        margin={"l": 18, "r": 16, "t": 48, "b": 22},
         hovermode="x unified",
-        template="plotly_dark",
-        paper_bgcolor="#0b1220",
-        plot_bgcolor="#0b1220",
-        font={"color": "#dbe6f5"},
-        xaxis={"rangeslider": {"visible": False}, "showgrid": False},
-        yaxis={"gridcolor": "#25334a", "fixedrange": False},
-        hoverlabel={"bgcolor": "#16243a", "font": {"color": "#f3f7ff", "size": 12}},
+        xaxis={"rangeslider": {"visible": False}},
+        yaxis={"fixedrange": False},
     )
-    return fig
+    return _style_plotly_figure(fig, height=360)
 
 
 def _returns_figure(data: SynopsisData) -> go.Figure:
     values = data.returns.percent
     fig = go.Figure(
-        go.Scatter(
+        go.Bar(
             x=values.index,
             y=values,
-            mode="lines",
             name="Daily log return",
-            line={"color": "#60d5b0", "width": 1},
+            marker={
+                "color": ["#DC2626" if value < 0 else "#0D9488" for value in values],
+                "line": {"width": 0},
+            },
             hovertemplate="%{x|%d %b %Y}<br>Return: %{y:.3f}%<extra></extra>",
         )
     )
-    fig.add_hline(y=0, line_color="#8798ad", line_width=1)
-    return _chart_layout(fig, "Daily log returns", "Log return (%)", height=275)
+    fig.add_hline(y=0, line_color="#64748B", line_width=1)
+    fig.update_layout(bargap=0.04, hovermode="closest")
+    fig.update_yaxes(ticksuffix="%", tickformat=".1f", zeroline=True, zerolinewidth=1.2, zerolinecolor="#17263D")
+    return _chart_layout(fig, "Daily log returns", "Log return (%)", height=360)
 
 
-def _rolling_volatility_figure(data: SynopsisData) -> go.Figure:
-    metrics = calculate_dashboard_metrics(data.market_data, data.returns)
+def _rolling_volatility_figure(
+    data: SynopsisData, metrics: DashboardMetrics | None = None
+) -> go.Figure:
+    metrics = metrics or calculate_dashboard_metrics(data.market_data, data.returns)
     fig = go.Figure(
         go.Scatter(
             x=metrics.rolling_volatility_series_pct.index,
             y=metrics.rolling_volatility_series_pct,
             mode="lines",
             name="20-session volatility",
-            line={"color": "#f0b85a", "width": 1.7},
+            line={"color": "#0D9488", "width": 1.8},
             hovertemplate="%{x|%d %b %Y}<br>Annualised volatility: %{y:.2f}%<extra></extra>",
         )
     )
-    return _chart_layout(fig, "Rolling volatility · 20 sessions", "Annualised volatility (%)", height=275)
+    fig.update_yaxes(ticksuffix="%", tickformat=".1f")
+    return _chart_layout(fig, "Rolling volatility · 20 sessions", "Annualised volatility (%)", height=360)
 
 
-def _drawdown_figure(data: SynopsisData) -> go.Figure:
-    metrics = calculate_dashboard_metrics(data.market_data, data.returns)
+def _drawdown_figure(data: SynopsisData, metrics: DashboardMetrics | None = None) -> go.Figure:
+    metrics = metrics or calculate_dashboard_metrics(data.market_data, data.returns)
     fig = go.Figure(
         go.Scatter(
             x=metrics.drawdown_series_pct.index,
@@ -705,12 +958,14 @@ def _drawdown_figure(data: SynopsisData) -> go.Figure:
             mode="lines",
             name="Drawdown",
             fill="tozeroy",
-            line={"color": "#ef6b73", "width": 1.4},
-            fillcolor="rgba(239,107,115,.16)",
+            line={"color": "#DC2626", "width": 1.5},
+            fillcolor="rgba(220,38,38,.10)",
             hovertemplate="%{x|%d %b %Y}<br>Drawdown: %{y:.2f}%<extra></extra>",
         )
     )
-    return _chart_layout(fig, "Historical drawdown", "Peak-to-trough drawdown (%)", height=250)
+    fig.add_hline(y=0, line_color="#64748B", line_width=0.9)
+    fig.update_yaxes(ticksuffix="%", tickformat=".1f")
+    return _chart_layout(fig, "Historical drawdown", "Peak-to-trough drawdown (%)", height=360)
 
 
 def _distribution_figure(data: SynopsisData) -> go.Figure:
@@ -721,12 +976,12 @@ def _distribution_figure(data: SynopsisData) -> go.Figure:
             nbinsx=60,
             histnorm="probability density",
             name="Empirical distribution",
-            marker_color="#9278f6",
-            opacity=0.78,
+            marker_color="#0D9488",
+            opacity=0.72,
             hovertemplate="Return: %{x:.3f}%<br>Density: %{y:.4f}<extra></extra>",
         )
     )
-    fig.add_vline(x=data.stats.mean_pct, line_dash="dash", line_color="#f0b85a", annotation_text="Mean")
+    fig.add_vline(x=data.stats.mean_pct, line_dash="dash", line_color="#475569", annotation_text="Mean")
     return _chart_layout(fig, "Daily return distribution", "Daily log return (%)", height=300)
 
 
@@ -738,28 +993,89 @@ def _chart_layout(fig: go.Figure, title: str, y_title: str, *, height: int) -> g
         height=height,
         margin={"l": 18, "r": 14, "t": 46, "b": 18},
         hovermode="x unified",
-        template="plotly_dark",
-        paper_bgcolor="#0b1220",
-        plot_bgcolor="#0b1220",
-        font={"color": "#dbe6f5"},
-        xaxis={"showgrid": False},
-        yaxis={"gridcolor": "#25334a"},
         showlegend=False,
-        hoverlabel={"bgcolor": "#16243a", "font": {"color": "#f3f7ff", "size": 12}},
     )
-    return fig
+    return _style_plotly_figure(fig, height=height)
 
 
-def _render_risk_backtesting(selected_ticker: str) -> None:
+def _render_statistical_diagnostics(returns: ReturnSeries) -> None:
+    st.markdown("#### Stationarity, autocorrelation & volatility-clustering tests")
+    try:
+        with st.spinner("Running the existing return-series diagnostic tests..."):
+            diagnostics, acf_figure, pacf_figure, squared_acf_figure = _cached_return_diagnostics(
+                returns,
+                _diagnostics_cache_key(returns),
+            )
+    except StatisticsError as exc:
+        st.warning(f"Statistical diagnostics are unavailable for this sample: {exc}")
+        return
+
+    st.caption(
+        f"Tests use percent-scale log returns and the existing default gap policy. "
+        f"{diagnostics.n_gap_flagged} gap-flagged observation(s) were retained in this sample. "
+        "A p-value below 0.05 rejects the listed null hypothesis; results describe this sample only."
+    )
+    groups = (
+        ("Stationarity diagnostics", (diagnostics.adf, diagnostics.kpss)),
+        ("Return autocorrelation", (diagnostics.ljung_box_returns,)),
+        ("ARCH effects & volatility clustering", (diagnostics.ljung_box_squared, diagnostics.arch_lm)),
+    )
+    for heading, results in groups:
+        st.markdown(f"#### {heading}")
+        rows = [{
+            "Test": result.test_name,
+            "Statistic": f"{result.statistic:.4f}",
+            "p-value": _format_metric(result.p_value, decimals=4),
+            "Lags": result.lags_used if result.lags_used is not None else "—",
+            "Observations": result.n_observations,
+            "Conclusion at 5%": "Reject null" if result.rejects_null else "Fail to reject",
+        } for result in results]
+        st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+        for result in results:
+            with st.expander(result.test_name):
+                st.markdown(f"**Null hypothesis:** {result.null_hypothesis}")
+                st.write(result.interpretation)
+                for note in result.notes:
+                    st.caption(note)
+
+    _style_matplotlib_figure(acf_figure)
+    _style_matplotlib_figure(pacf_figure)
+    _style_matplotlib_figure(squared_acf_figure)
+    st.markdown("#### ACF & PACF views")
+    first, second = st.columns(2, gap="medium")
+    with first:
+        st.pyplot(acf_figure, use_container_width=True)
+    with second:
+        st.pyplot(pacf_figure, use_container_width=True)
+    st.markdown("#### Squared-return autocorrelation")
+    st.pyplot(squared_acf_figure, use_container_width=True)
+    st.caption("The squared-return ACF is descriptive; ARCH-LM and Ljung–Box on squared returns are the formal tests.")
+
+
+def _style_plotly_figure(
+    fig: go.Figure,
+    *,
+    height: int | None = None,
+    margin: dict | None = None,
+    **layout: object,
+) -> go.Figure:
+    """Apply the shared light analytical theme to dashboard Plotly charts."""
+    return style_plotly_figure(fig, height=height, margin=margin, **layout)
+
+
+def _render_risk_backtesting(
+    selected_ticker: str,
+    stage13_artifacts: Stage13DashboardArtifacts | None = None,
+    var_artifacts: VaRDashboardArtifacts | None = None,
+) -> None:
     """Present saved NIFTY 50 VaR artifacts; this view never runs model fits."""
-    artifacts = load_var_dashboard_artifacts()
+    artifacts = var_artifacts or load_var_dashboard_artifacts()
     if not artifacts.available:
         if artifacts.status == "missing":
             st.info(artifacts.message)
         else:
             st.warning(artifacts.message)
         st.caption("Risk forecasts and tests are generated by the separate Stage 10 experiment.")
-        _render_stage13_risk_monitoring()
         return
 
     assert artifacts.forecasts is not None
@@ -788,11 +1104,11 @@ def _render_risk_backtesting(selected_ticker: str) -> None:
         "is greater than that threshold. The lines compare realised losses with 95% and 99% VaR; "
         "crosses mark breach dates."
     )
-    figure = plot_var_forecasts(
+    figure = plot_var_forecasts_interactive(
         artifacts.forecasts,
         title=f"NIFTY 50 realised losses and VaR · {evaluation['start']} to {evaluation['end']}",
     )
-    st.pyplot(figure, clear_figure=True, use_container_width=True)
+    st.plotly_chart(figure, use_container_width=True, config={"displaylogo": False})
 
     st.markdown("#### Backtest comparison")
     display = artifacts.summary.loc[:, [
@@ -830,8 +1146,8 @@ def _render_risk_backtesting(selected_ticker: str) -> None:
         "These results describe one historical 252-observation evaluation period and do not guarantee future risk performance. "
         "At 99% confidence only about 2.52 breaches are expected in 252 observations, so backtests have limited statistical power."
     )
-    stage13 = load_stage13_dashboard_artifacts()
-    if stage13.available and stage13.monitoring is not None and stage13.risk_metadata is not None:
+    stage13 = stage13_artifacts or load_stage13_dashboard_artifacts()
+    if stage13.risk_available and stage13.monitoring is not None and stage13.risk_metadata is not None:
         risk_frame = stage13.monitoring
         risk_config = stage13.risk_metadata["risk_configuration"]
         st.markdown("#### Historical VaR and Expected Shortfall joint score")
@@ -846,7 +1162,6 @@ def _render_risk_backtesting(selected_ticker: str) -> None:
         if es_rows:
             st.dataframe(pd.DataFrame(es_rows), hide_index=True, use_container_width=True)
             st.caption("FZ0 is a joint scoring rule for positive loss VaR and ES forecasts. Scores assess the Stage 13 rolling historical method and are not directly comparable with price or variance forecast errors.")
-    _render_stage13_risk_monitoring()
 
 
 def _render_dashboard(data: SynopsisData) -> None:
@@ -855,20 +1170,22 @@ def _render_dashboard(data: SynopsisData) -> None:
     ticker = profile.ticker
     unit = _price_unit(ticker)
     ticker_text = html.escape(ticker)
+    market_name = next((name for name, assets in ASSET_PRESETS.items() if ticker in assets.values()), "Custom market")
     source_text = html.escape(profile.source.replace("_", " ").title())
     cache_status = "cached" if profile.from_cache else "updated"
 
     st.markdown(
         f"""<div class="product-header">
-          <div><div class="product-title">Volatility Analytics</div>
-          <div class="product-subtitle">Market Risk Engine</div></div>
-          <div class="data-status"><span class="status-dot">●</span> {source_text} data · {cache_status}</div>
+          <div><div class="product-title">VOLATILITY / RISK ENGINE</div>
+          <div class="product-subtitle">Quantitative Market Intelligence &amp; Risk Analytics</div></div>
+          <div class="data-status">&#9679; {market_name} &middot; {source_text} data &middot; {cache_status}</div>
         </div>
         <div class="metadata-strip">
-          <strong>{ticker_text}</strong><span>Frequency {html.escape(profile.frequency)}</span>
-          <span>{profile.first_price_date:%d %b %Y} – {profile.last_price_date:%d %b %Y}</span>
-          <span>{profile.price_observations:,} observations</span>
-          <span>Fetched {profile.fetched_at:%d %b %Y · %H:%M UTC}</span>
+          <strong>{ticker_text}</strong><span>Latest observation {profile.last_price_date:%d %b %Y}</span>
+          <span>{html.escape(profile.frequency)} frequency</span>
+          <span>Coverage {profile.first_price_date:%d %b %Y} to {profile.last_price_date:%d %b %Y}</span>
+          <span>{profile.price_observations:,} price observations</span>
+          <span>Data fetched {profile.fetched_at:%d %b %Y, %H:%M UTC}</span>
         </div>""",
         unsafe_allow_html=True,
     )
@@ -879,65 +1196,116 @@ def _render_dashboard(data: SynopsisData) -> None:
             "(500 recommended for this synopsis)."
         )
 
-    st.markdown("#### Market snapshot")
-    kpis = st.columns(5, gap="small")
-    price_suffix = f" {unit}" if unit else ""
-    kpis[0].metric("Latest price", _format_metric(metrics.latest_price, price_suffix, 2))
-    kpis[1].metric(
-        "Last completed daily return",
-        _format_metric(metrics.latest_completed_return_pct, "%", 3),
-        help=(
-            f"Observation date: {metrics.latest_completed_return_date}"
-            if metrics.latest_completed_return_date
-            else "No completed return is available."
-        ),
+    sections = [
+        "Market Overview",
+        "Statistical Analysis",
+        "Forecast Lab",
+        "Risk & Backtesting",
+        "Stress Testing",
+        "Data & Diagnostics",
+    ]
+    st.sidebar.markdown("### ANALYTICS")
+    section = st.sidebar.radio(
+        "Analysis section", sections, label_visibility="collapsed", key="dashboard_section"
     )
-    kpis[2].metric("20D volatility · ann.", _format_metric(metrics.rolling_volatility_20_pct, "%", 2))
-    kpis[3].metric("20D return · historical", _format_metric(metrics.trailing_20_session_return_pct, "%", 2))
-    kpis[4].metric("Maximum drawdown", _format_metric(metrics.maximum_drawdown_pct, "%", 2))
+    context = {
+        "Market Overview": "Price action, realized volatility, returns and drawdown for the selected sample.",
+        "Statistical Analysis": "Distribution shape and statistical properties of daily log returns.",
+        "Forecast Lab": "Saved out-of-sample price forecasts and model evaluation results.",
+        "Risk & Backtesting": "Saved VaR forecasts, breach tests and rolling risk monitoring.",
+        "Stress Testing": "Saved historical and hypothetical portfolio stress scenarios.",
+        "Data & Diagnostics": "Sample quality, diagnostic tests and saved-artifact validation status.",
+    }
+    st.markdown(f"<div class='section-heading'>{html.escape(section)}</div>", unsafe_allow_html=True)
+    st.markdown(f"<div class='section-context'>{context[section]}</div>", unsafe_allow_html=True)
 
-    st.plotly_chart(
-        _price_figure(data),
-        use_container_width=True,
-        config={"displaylogo": False, "scrollZoom": True},
-    )
-
-    behavior_tab, distribution_tab, profile_tab, forecast_tab, risk_tab = st.tabs(
-        ["Market behaviour", "Returns & distribution", "Profile & data health", "Forecasting", "Risk & Backtesting"]
-    )
-    with behavior_tab:
-        left, right = st.columns(2, gap="small")
-        with left:
-            st.plotly_chart(_returns_figure(data), use_container_width=True, config={"displaylogo": False})
-        with right:
-            st.plotly_chart(
-                _rolling_volatility_figure(data),
-                use_container_width=True,
-                config={"displaylogo": False},
+    if section == "Market Overview":
+        st.markdown("<div class='section-kicker'>Selected asset snapshot</div>", unsafe_allow_html=True)
+        kpis = st.columns(4, gap="small")
+        price_suffix = f" {unit}" if unit else ""
+        kpis[0].metric("Latest price", _format_metric(metrics.latest_price, price_suffix, 2))
+        kpis[1].metric(
+            "Last completed daily return",
+            _format_metric(metrics.latest_completed_return_pct, "%", 3),
+            help=(f"Observation date: {metrics.latest_completed_return_date}"
+                  if metrics.latest_completed_return_date else "No completed return is available."),
+        )
+        kpis[2].metric(
+            "20-session realised volatility · annualised",
+            _format_metric(metrics.rolling_volatility_20_pct, "%", 2),
+        )
+        kpis[3].metric(
+            "Maximum drawdown · selected sample",
+            _format_metric(metrics.maximum_drawdown_pct, "%", 2),
+        )
+        stage13 = load_stage13_dashboard_artifacts()
+        if stage13.risk_available and stage13.summary is not None:
+            st.markdown("<div class='section-kicker'>Saved NIFTY 50 risk snapshot</div>", unsafe_allow_html=True)
+            st.caption(
+                f"Stage 13A · {stage13.summary['start']} to {stage13.summary['end']} · "
+                "rolling historical risk"
             )
-        st.plotly_chart(_drawdown_figure(data), use_container_width=True, config={"displaylogo": False})
-
-    with distribution_tab:
-        st.plotly_chart(_distribution_figure(data), use_container_width=True, config={"displaylogo": False})
-        stats_cols = st.columns(4, gap="small")
-        stats_cols[0].metric("Count", f"{stats.count:,}")
-        stats_cols[1].metric("Mean / median", f"{stats.mean_pct:.3f}% / {stats.median_pct:.3f}%")
-        stats_cols[2].metric("Std. deviation", f"{stats.std_pct:.3f}%")
-        stats_cols[3].metric("Skew / excess kurtosis", f"{stats.skewness:.2f} / {stats.excess_kurtosis:.2f}")
-        st.caption(
-            f"Observed range: {stats.minimum_pct:.2f}% to {stats.maximum_pct:.2f}% · Daily log returns"
+            latest_risk = stage13.summary["latest"]
+            risk_kpis = st.columns(4, gap="small")
+            risk_kpis[0].metric("NIFTY 50 VaR 95%", _format_metric(latest_risk.get("historical_var_95_pct"), "%", 2))
+            risk_kpis[1].metric("NIFTY 50 ES 95%", _format_metric(latest_risk.get("historical_es_95_pct"), "%", 2))
+            risk_kpis[2].metric("NIFTY 50 VaR 99%", _format_metric(latest_risk.get("historical_var_99_pct"), "%", 2))
+            risk_kpis[3].metric("NIFTY 50 ES 99%", _format_metric(latest_risk.get("historical_es_99_pct"), "%", 2))
+        st.markdown("<div class='section-kicker'>Market behaviour</div>", unsafe_allow_html=True)
+        st.plotly_chart(
+            _price_figure(data), use_container_width=True,
+            config={"displaylogo": False, "scrollZoom": True},
+        )
+        st.plotly_chart(
+            _rolling_volatility_figure(data, metrics), use_container_width=True,
+            config={"displaylogo": False},
+        )
+        st.plotly_chart(_returns_figure(data), use_container_width=True, config={"displaylogo": False})
+        st.plotly_chart(
+            _drawdown_figure(data, metrics), use_container_width=True,
+            config={"displaylogo": False},
         )
 
-    with profile_tab:
+    elif section == "Statistical Analysis":
+        st.markdown("<div class='section-kicker'>Return distribution</div>", unsafe_allow_html=True)
+        st.plotly_chart(_distribution_figure(data), use_container_width=True, config={"displaylogo": False})
+        stats_cols = st.columns(4, gap="small")
+        stats_cols[0].metric("Observations", f"{stats.count:,}")
+        stats_cols[1].metric("Mean / median", f"{stats.mean_pct:.3f}% / {stats.median_pct:.3f}%")
+        stats_cols[2].metric("Standard deviation", f"{stats.std_pct:.3f}%")
+        stats_cols[3].metric("Skew / excess kurtosis", f"{stats.skewness:.2f} / {stats.excess_kurtosis:.2f}")
+        st.caption(f"Observed range: {stats.minimum_pct:.2f}% to {stats.maximum_pct:.2f}% · Daily log returns")
+        _render_statistical_diagnostics(data.returns)
+
+    elif section == "Forecast Lab":
+        _render_forecasting(load_forecast_dashboard_artifacts())
+
+    elif section == "Risk & Backtesting":
+        stage13 = load_stage13_dashboard_artifacts()
+        _render_risk_backtesting(ticker, stage13, load_var_dashboard_artifacts())
+        _render_stage13_risk_monitoring(stage13)
+
+    elif section == "Stress Testing":
+        _render_stress_scenarios(load_stage13_dashboard_artifacts())
+
+    elif section == "Data & Diagnostics":
+        var_artifact = load_var_dashboard_artifacts()
+        stage13 = load_stage13_dashboard_artifacts()
+        forecast_artifact = load_forecast_dashboard_artifacts()
         q = profile.quality
-        st.markdown("#### Data health")
-        health = st.columns(6, gap="small")
+        st.markdown("<div class='section-kicker'>Dataset profile & data health</div>", unsafe_allow_html=True)
+        st.caption(
+            f"{profile.ticker} · {profile.frequency} data · "
+            f"{profile.first_price_date:%d %b %Y} to {profile.last_price_date:%d %b %Y}"
+        )
+        health = st.columns(3, gap="small")
         health[0].metric("Price observations", f"{profile.price_observations:,}")
         health[1].metric("Return observations", f"{profile.return_observations:,}")
-        health[2].metric("Missing closes removed", q.missing_close_rows)
-        health[3].metric("Duplicate timestamps", q.duplicate_timestamps)
-        health[4].metric("Gap-flagged returns", q.gap_flagged_returns)
-        health[5].metric("Missing closes remaining", 0)
+        health[2].metric("Gap-flagged returns", q.gap_flagged_returns)
+        quality = st.columns(3, gap="small")
+        quality[0].metric("Missing closes removed", q.missing_close_rows)
+        quality[1].metric("Duplicate timestamps", q.duplicate_timestamps)
+        quality[2].metric("Missing closes remaining", 0)
 
         good, attention = st.columns(2, gap="small")
         with good:
@@ -949,8 +1317,7 @@ def _render_dashboard(data: SynopsisData) -> None:
         provisional_note = (
             f"Latest bar {q.provisional_bar} may be provisional "
             f"({'excluded from returns' if q.provisional_bar_excluded else 'included in returns'})"
-            if q.provisional_bar
-            else "No latest bar flagged as provisional"
+            if q.provisional_bar else "No latest bar flagged as provisional"
         )
         has_attention = bool(q.gap_flagged_returns or q.provisional_bar)
         attention_label = "ATTENTION" if has_attention else "CLEAR"
@@ -963,22 +1330,67 @@ def _render_dashboard(data: SynopsisData) -> None:
             )
         st.caption("Gap-spanning returns are retained and flagged for review; they are not treated as missing observations.")
 
-    with risk_tab:
-        _render_risk_backtesting(ticker)
-
-    with forecast_tab:
-        _render_forecasting()
-
-    st.markdown("#### What the data shows")
-    findings = insight_cards(stats, metrics)
-    finding_cols = st.columns(len(findings), gap="small")
-    for column, finding in zip(finding_cols, findings):
-        column.markdown(
-            f"<div class='insight-card'><div class='insight-label'>{html.escape(finding.label)}</div>"
-            f"<div class='insight-value'>{html.escape(finding.value)}</div>"
-            f"<div class='insight-note'>{html.escape(finding.note)}</div></div>",
-            unsafe_allow_html=True,
-        )
+        st.markdown("<div class='section-kicker'>Stage 10 VaR artifact</div>", unsafe_allow_html=True)
+        if var_artifact.status == "missing":
+            st.info(var_artifact.message)
+        elif var_artifact.status == "incomplete":
+            st.error(var_artifact.message)
+        elif var_artifact.status == "stale":
+            st.warning(var_artifact.message)
+        else:
+            st.success("Stage 10 VaR forecasts and backtest results passed schema and data checks.")
+            assert var_artifact.metadata is not None
+            evaluation = var_artifact.metadata["evaluation"]
+            st.caption(
+                f"{evaluation['start']} to {evaluation['end']} · "
+                f"{evaluation['observations']} evaluation observations · "
+                f"artifacts saved {var_artifact.artifacts_saved_at:%d %b %Y, %H:%M UTC}"
+            )
+        st.markdown("<div class='section-kicker'>Stage 13A rolling risk monitoring</div>", unsafe_allow_html=True)
+        if stage13.risk_status == "ready":
+            st.success(stage13.risk_message)
+        elif stage13.risk_status == "stale":
+            st.warning(stage13.risk_message)
+        elif stage13.risk_status == "incomplete":
+            st.error(stage13.risk_message)
+        else:
+            st.info(stage13.risk_message)
+        if stage13.risk_available:
+            assert stage13.risk_metadata is not None and stage13.summary is not None
+            st.caption(
+                f"{stage13.risk_metadata['data']['ticker']} · "
+                f"{stage13.summary['start']} to {stage13.summary['end']}"
+            )
+        st.markdown("<div class='section-kicker'>Stage 13B stress testing</div>", unsafe_allow_html=True)
+        if stage13.stress_status == "ready":
+            st.success(stage13.stress_message)
+        elif stage13.stress_status == "stale":
+            st.warning(stage13.stress_message)
+        elif stage13.stress_status == "incomplete":
+            st.error(stage13.stress_message)
+        else:
+            st.info(stage13.stress_message)
+        if stage13.stress_available:
+            assert stage13.stress_metadata is not None
+            st.caption(
+                f"{stage13.stress_metadata['data']['ticker']} · "
+                f"{len(stage13.scenarios)} saved scenarios"
+            )
+        st.markdown("<div class='section-kicker'>Saved forecast artifact</div>", unsafe_allow_html=True)
+        if forecast_artifact.status == "missing":
+            st.info(forecast_artifact.message)
+        elif forecast_artifact.status == "incomplete":
+            st.error(forecast_artifact.message)
+        elif forecast_artifact.status == "stale":
+            st.warning(forecast_artifact.message)
+        else:
+            st.success("Stage 12A forecast artifacts passed schema and data checks.")
+            assert forecast_artifact.metadata is not None
+            forecast_evaluation = forecast_artifact.metadata["evaluation"]
+            st.caption(
+                f"{forecast_evaluation['start']} to {forecast_evaluation['end']} · "
+                f"{forecast_evaluation['observations']} held-out sessions"
+            )
 
 
 def main() -> None:
@@ -998,6 +1410,13 @@ def main() -> None:
         "Custom",
     )
     market_options = ["India", "United States", "Custom"]
+    st.sidebar.markdown(
+        """<div class="sidebar-brand">
+          <div class="sidebar-brand-title">V / R ENGINE</div>
+          <div class="sidebar-brand-subtitle">Market intelligence<br>Volatility &amp; risk analytics</div>
+        </div>""",
+        unsafe_allow_html=True,
+    )
     with st.sidebar.form("market_controls"):
         st.markdown("## Market controls")
         group = st.selectbox("Market", market_options, index=market_options.index(configured_group))
